@@ -37,8 +37,10 @@ var directDomains = []string{
 }
 
 // dlc.dat sections copied into DIRECT.
+// REDDIT is unblocked in RU but blocks datacenter/VPS IPs (and resolves to Fastly CIDRs in ip.dat:IP),
+// so keeping it in DIRECT ensures traffic exits via the client's own ISP IP instead of VPN egress.
 var directDlcSections = []string{
-	"AVITO", "ALIBABA",
+	"AVITO", "ALIBABA", "REDDIT",
 	"YANDEX", "VK", "OZON", "WILDBERRIES", "SBER", "SBERBANK",
 	"MAILRU", "CATEGORY-GOV-RU", "KINOPOISK", "RUTUBE", "2GIS", "DZEN",
 	"ROSTELECOM", "MEGAFON",
@@ -70,7 +72,7 @@ var extraIPs = []string{}
 var extraYouTubeIPs = []string{}
 
 // Additional dlc.dat sections to inject into DOMAINS (by name)
-var injectSections = []string{"EHENTAI", "GOOGLE-DEEPMIND", "TIKTOK", "REDDIT"}
+var injectSections = []string{"EHENTAI", "GOOGLE-DEEPMIND", "TIKTOK"}
 
 var dropSections = map[string]bool{
 	"BYPASS": true, "CN": true, "RU": true,

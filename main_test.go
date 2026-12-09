@@ -156,13 +156,14 @@ func captureStdout(t *testing.T, fn func()) string {
 	return captured.String()
 }
 
-func TestInjectExtra_IncludesDeepmindAndRedditInDomains(t *testing.T) {
+func TestInjectExtra_DeepmindInDomainsAndRedditInDirect(t *testing.T) {
 	dlc := &router.GeoSiteList{Entry: []*router.GeoSite{
 		{CountryCode: "GOOGLE-DEEPMIND", Domain: []*router.Domain{
 			{Type: router.Domain_RootDomain, Value: "gemini.google.com"},
 		}},
 		{CountryCode: "REDDIT", Domain: []*router.Domain{
 			{Type: router.Domain_RootDomain, Value: "reddit.com"},
+			{Type: router.Domain_RootDomain, Value: "redd.it"},
 		}},
 	}}
 	merged := &router.GeoSiteList{Entry: []*router.GeoSite{
@@ -174,19 +175,28 @@ func TestInjectExtra_IncludesDeepmindAndRedditInDomains(t *testing.T) {
 	var out *router.GeoSiteList
 	captureStdout(t, func() {
 		out = injectExtra(merged, dlc, injectSections, nil)
+		out = addDirectSection(out, dlc, nil, directDlcSections)
 	})
 
-	if len(out.Entry) != 1 || out.Entry[0].CountryCode != sectionDomains {
-		t.Fatalf("expected only DOMAINS section, got %+v", out.Entry)
+	if len(out.Entry) != 2 || out.Entry[0].CountryCode != sectionDomains || out.Entry[1].CountryCode != sectionDirect {
+		t.Fatalf("expected [DOMAINS DIRECT], got %+v", out.Entry)
 	}
-	got := map[string]bool{}
+	domSet := map[string]bool{}
 	for _, d := range out.Entry[0].Domain {
-		got[d.Value] = true
+		domSet[d.Value] = true
 	}
-	for _, want := range []string{"example.com", "gemini.google.com", "reddit.com"} {
-		if !got[want] {
-			t.Fatalf("DOMAINS missing %q, got %+v", want, out.Entry[0].Domain)
-		}
+	dirSet := map[string]bool{}
+	for _, d := range out.Entry[1].Domain {
+		dirSet[d.Value] = true
+	}
+	if !domSet["gemini.google.com"] {
+		t.Fatalf("DOMAINS missing gemini.google.com")
+	}
+	if domSet["reddit.com"] || domSet["redd.it"] {
+		t.Fatalf("DOMAINS must not contain Reddit domains (they belong in DIRECT)")
+	}
+	if !dirSet["reddit.com"] || !dirSet["redd.it"] {
+		t.Fatalf("DIRECT missing Reddit domains: %+v", out.Entry[1].Domain)
 	}
 }
 
