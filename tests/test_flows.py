@@ -29,7 +29,7 @@ class FakeDeps:
         rc, out = 0, ""
         if "systemctl restart x-ui" in cmd:
             rc = 0 if (self.systemctl_restart_ok if self.systemctl_restart_ok is not None else self.restart_ok) else 1
-        elif cmd.startswith("sudo -S") or cmd.startswith("sh -c"):
+        elif cmd.startswith("sudo -S") or cmd.startswith("sudo -n sh -c") or cmd.startswith("sh -c"):
             # rollback restore (also wrapped in sh -c / sudo -S so non-root can
             # move root-owned targets): "[ -f <bak> ] && mv -f <bak> <tgt> || true"
             # Apply also contains `[ -f <tgt> ]` for the bak refresh, so key off
@@ -545,3 +545,17 @@ def test_pending_reload_state_roundtrip(tmp_path):
     assert ugf.load_pending_reloads(sf) == {"BEGET", "ROUTER"}
     ugf.save_pending_reloads(sf, set())
     assert ugf.load_pending_reloads(sf) == set()
+
+
+def test_apply_xui_nonroot_nopasswd_uses_sudo_n(tmp_path):
+    t = {"name": "SPB", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "seedmon"},
+         "geo_dir": "/d", "panel": {"base": "b", "token": "t"}}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    r = ugf.apply_xui(t, golden, force=False, deps=d)
+    assert r["ok"], r["msg"]
+    assert d.box["/d/ip.dat"] == b"NEW_IP"
+    assert any(cmd.startswith("sudo -n sh -c") and sd is None for cmd, sd in d.exec_log)

@@ -60,8 +60,6 @@ def validate_target(t: dict) -> None:
         for k in ("base", "token"):
             if k not in t["panel"]:
                 raise UpdateError(f"target {t['name']} panel missing {k}")
-        if t["ssh"]["user"] != "root" and "sudo_password" not in t:
-            raise UpdateError(f"target {t['name']}: sudo_password required for non-root xui user")
     elif t["kind"] == "router":
         _need(t, "geo_dir")
     elif t["kind"] == "docker-updater":
@@ -96,7 +94,7 @@ def parse_restart_response(text: str) -> bool:
     except Exception:
         return False
 
-def build_apply_command(geo_dir, remote_name, tmp_path, user):
+def build_apply_command(geo_dir, remote_name, tmp_path, user, has_sudo_pw=True):
     target = f"{geo_dir}/{remote_name}"
     bak = f"{target}.bak"
     # set -e so mv/chmod/chown failures surface as rc!=0. If the live file
@@ -110,10 +108,12 @@ def build_apply_command(geo_dir, remote_name, tmp_path, user):
              f"chown root:root {shlex.quote(target)}")
     if not needs_sudo(user):
         return (f"sh -c {shlex.quote(inner)}", None)
+    if not has_sudo_pw:
+        return (f"sudo -n sh -c {shlex.quote(inner)}", None)
     # sudo -S reads password from stdin (no-op if NOPASSWD); password never hits argv
     return (f"sudo -S -p '' sh -c {shlex.quote(inner)}", "PW")
 
-def build_restore_command(geo_dir, remote_name, user):
+def build_restore_command(geo_dir, remote_name, user, has_sudo_pw=True):
     """Restore geo_dir/remote_name from its .bak. Must use sudo for non-root:
     apply chowns targets to root:root, so a plain mv as the SSH user fails
     silently and leaves the bad file in place while reporting 'rolled back'."""
@@ -122,6 +122,8 @@ def build_restore_command(geo_dir, remote_name, user):
     inner = f"[ -f {shlex.quote(bak)} ] && mv -f {shlex.quote(bak)} {shlex.quote(tgt)} || true"
     if not needs_sudo(user):
         return (f"sh -c {shlex.quote(inner)}", None)
+    if not has_sudo_pw:
+        return (f"sudo -n sh -c {shlex.quote(inner)}", None)
     return (f"sudo -S -p '' sh -c {shlex.quote(inner)}", "PW")
 
 def filter_targets(targets, only):
@@ -413,7 +415,7 @@ def _post_check_xray(deps, client):
     return out.strip() != ""
 
 def _restore(client, deps, geo_dir, remote_name, user="root", sudo_pw=None):
-    cmd, stdin = build_restore_command(geo_dir, remote_name, user)
+    cmd, stdin = build_restore_command(geo_dir, remote_name, user, has_sudo_pw=bool(sudo_pw))
     deps.ssh_exec(client, cmd, stdin_data=(sudo_pw if stdin else None))
 
 def _record_apply_result(applied, remote, gsha, pre_sha, post_sha, rc, name, err):
@@ -459,7 +461,7 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False):
             deps.ssh_upload(client, golden[rel]["path"], tmp)
             if deps.remote_sha256(client, tmp) != gsha:
                 raise UpdateError(f"{name}: uploaded {remote} SHA mismatch")
-            cmd, stdin = build_apply_command(geo_dir, remote, tmp, user)
+            cmd, stdin = build_apply_command(geo_dir, remote, tmp, user, has_sudo_pw=bool(sudo_pw))
             rc, _, err = deps.ssh_exec(client, cmd, stdin_data=(sudo_pw if stdin else None))
             # Mark on rc==0 *before* post-sha so an SSH drop during verify
             # still rolls back (bak is fresh under set -e).
@@ -480,8 +482,8 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False):
             # Fallback to SSH restart if panel API failed (e.g. non-standard panel port blocked by DPI)
             restart_cmd = "systemctl restart x-ui"
             if needs_sudo(user):
-                restart_cmd = f"sudo -S -p '' {restart_cmd}"
-            rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if stdin else None))
+                restart_cmd = (f"sudo -S -p '' {restart_cmd}" if sudo_pw else f"sudo -n {restart_cmd}")
+            rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
             if rc == 0:
                 ok = True
                 restarted_via = "xray restarted (via ssh fallback)"
@@ -536,7 +538,7 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False):
             deps.ssh_upload(client, golden[rel]["path"], tmp)
             if deps.remote_sha256(client, tmp) != gsha:
                 raise UpdateError(f"{name}: uploaded {remote} SHA mismatch")
-            cmd, stdin = build_apply_command(geo_dir, remote, tmp, user)
+            cmd, stdin = build_apply_command(geo_dir, remote, tmp, user, has_sudo_pw=bool(sudo_pw))
             rc, _, err = deps.ssh_exec(client, cmd, stdin_data=(sudo_pw if (stdin and sudo_pw) else None))
             if rc == 0:
                 applied[remote] = gsha

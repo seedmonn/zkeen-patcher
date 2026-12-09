@@ -42,17 +42,16 @@ def test_validate_target_xui_requires_panel():
     with pytest.raises(ugf.UpdateError):
         ugf.validate_target({"name": "X", "kind": "xui", "ssh": {"host": "h", "port": 22, "user": "root"}, "geo_dir": "/d"})
 
-def test_validate_target_xui_non_root_requires_sudo_password():
-    # #6: non-root xui user must carry sudo_password; root is unaffected
-    with pytest.raises(ugf.UpdateError, match="sudo_password required"):
-        ugf.validate_target({"name": "SPB", "kind": "xui",
-                             "ssh": {"host": "h", "port": 22, "user": "seedmon"},
-                             "geo_dir": "/d", "panel": {"base": "b", "token": "t"}})
+def test_validate_target_xui_non_root_allows_nopasswd():
+    # Non-root xui user may omit sudo_password when using NOPASSWD sudo (sudo -n)
+    ugf.validate_target({"name": "SPB", "kind": "xui",
+                         "ssh": {"host": "h", "port": 22, "user": "seedmon"},
+                         "geo_dir": "/d", "panel": {"base": "b", "token": "t"}})
     # root xui without sudo_password still validates
     ugf.validate_target({"name": "MSK", "kind": "xui",
                          "ssh": {"host": "h", "port": 22, "user": "root"},
                          "geo_dir": "/d", "panel": {"base": "b", "token": "t"}})
-    # non-root xui WITH sudo_password validates
+    # non-root xui WITH sudo_password still validates
     ugf.validate_target({"name": "SPB", "kind": "xui",
                          "ssh": {"host": "h", "port": 22, "user": "seedmon"},
                          "geo_dir": "/d", "sudo_password": "PW",
@@ -100,6 +99,11 @@ def test_build_apply_command_seedmon_uses_sudo_S():
     assert cmd.startswith("sudo -S -p ''") and stdin == "PW"
     assert "set -e" in cmd and "|| true" not in cmd
 
+def test_build_apply_command_seedmon_nopasswd_uses_sudo_n():
+    cmd, stdin = ugf.build_apply_command("/d", "ip.dat", "/tmp/x", "seedmon", has_sudo_pw=False)
+    assert cmd.startswith("sudo -n sh -c") and stdin is None
+    assert "set -e" in cmd and "|| true" not in cmd
+
 def test_build_restore_command_root_has_no_sudo():
     cmd, stdin = ugf.build_restore_command("/d", "ip.dat", "root")
     assert "sudo" not in cmd and stdin is None
@@ -110,6 +114,11 @@ def test_build_restore_command_seedmon_uses_sudo_S():
     # silently fails (Permission denied) while reporting "rolled back".
     cmd, stdin = ugf.build_restore_command("/d", "ip.dat", "seedmon")
     assert cmd.startswith("sudo -S -p ''") and stdin == "PW"
+    assert "ip.dat.bak" in cmd
+
+def test_build_restore_command_seedmon_nopasswd_uses_sudo_n():
+    cmd, stdin = ugf.build_restore_command("/d", "ip.dat", "seedmon", has_sudo_pw=False)
+    assert cmd.startswith("sudo -n sh -c") and stdin is None
     assert "ip.dat.bak" in cmd
 
 def test_filter_targets():
