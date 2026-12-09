@@ -26,9 +26,8 @@ def load_config(path: str) -> dict:
 def resolve_config(config_path: str, env=None) -> dict:
     """Load config from the TARGETS_JSON env var if set, else from config_path.
 
-    Enables clone-and-run with creds sourced from a GitHub Variable, e.g.
-    TARGETS_JSON="$(gh variable get TARGETS_JSON)" python3 scripts/update_geofiles.py
-    — no local secrets file required.
+    Keep target credentials strictly in a local 0600 file or dedicated secret
+    manager — never store targets.json in a GitHub Actions Variable.
     """
     if env is None:
         env = os.environ
@@ -437,6 +436,9 @@ def apply_xui(t, golden, force, deps, no_restart=False):
 
 def apply_router(t, golden, force, deps, no_restart=False):
     name, geo_dir = t["name"], t["geo_dir"]
+    user = t["ssh"].get("user", "root")
+    sudo_pw = t.get("sudo_password")
+    restart_cmd = t.get("restart_cmd", "xkeen -restart")
     applied = {}
     client = None
     try:
@@ -451,8 +453,8 @@ def apply_router(t, golden, force, deps, no_restart=False):
             deps.ssh_upload(client, golden[rel]["path"], tmp)
             if deps.remote_sha256(client, tmp) != gsha:
                 raise UpdateError(f"{name}: uploaded {remote} SHA mismatch")
-            cmd, _ = build_apply_command(geo_dir, remote, tmp, "root")  # root → no sudo
-            rc, _, err = deps.ssh_exec(client, cmd)
+            cmd, stdin = build_apply_command(geo_dir, remote, tmp, user)
+            rc, _, err = deps.ssh_exec(client, cmd, stdin_data=(sudo_pw if (stdin and sudo_pw) else None))
             if rc == 0:
                 applied[remote] = gsha
             post_sha = deps.remote_sha256(client, tgt)
@@ -461,22 +463,22 @@ def apply_router(t, golden, force, deps, no_restart=False):
             return {"ok": True, "msg": f"{name}: up to date", "sha": {}}
         if no_restart:
             return {"ok": True, "msg": f"{name}: updated {','.join(applied)} (--no-restart; core not restarted)", "sha": applied}
-        rc, _, _ = deps.ssh_exec(client, "xkeen -restart")
+        rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
         if rc != 0:
-            return {"ok": False, "msg": f"{name}: xkeen -restart failed (rc={rc}); files written but core NOT restarted", "sha": applied}
+            return {"ok": False, "msg": f"{name}: {restart_cmd} failed (rc={rc}); files written but core NOT restarted", "sha": applied}
         deps.sleep(5)
         if _post_check_xray(deps, client):
-            return {"ok": True, "msg": f"{name}: updated + xkeen restarted", "sha": applied}
+            return {"ok": True, "msg": f"{name}: updated + router xray restarted", "sha": applied}
         # rollback — only files written this run (see apply_xui note).
         for remote in applied:
-            _restore(client, deps, geo_dir, remote)
-        deps.ssh_exec(client, "xkeen -restart"); deps.sleep(3)
+            _restore(client, deps, geo_dir, remote, user=user, sudo_pw=sudo_pw)
+        deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None)); deps.sleep(3)
         return {"ok": False, "msg": f"{name}: xray down after update; rolled back", "sha": applied}
     except Exception as e:
         if client is not None:
             for remote in applied:
                 try:
-                    _restore(client, deps, geo_dir, remote)
+                    _restore(client, deps, geo_dir, remote, user=user, sudo_pw=sudo_pw)
                 except Exception:
                     pass
         suffix = "; rolled back" if applied else ""
@@ -517,7 +519,7 @@ def render_plan(targets, golden):
     lines = [f"golden: geoip.dat={golden['geoip.dat']['sha'][:12]}… geosite.dat={golden['geosite.dat']['sha'][:12]}…"]
     for t in targets:
         lines.append(f"  - {t['name']} ({t['kind']}): restart=" + {
-            "xui": "restartXrayService", "router": "xkeen -restart",
+            "xui": "restartXrayService", "router": t.get("restart_cmd", "xkeen -restart"),
             "docker-updater": f"docker restart {t.get('container')}"}.get(t["kind"], "?"))
     return "\n".join(lines)
 

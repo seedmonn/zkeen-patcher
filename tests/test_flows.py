@@ -471,7 +471,49 @@ def test_format_summary_full_success():
 
 
 def test_render_plan_lists_targets():
-    targets = [{"name": "MSK", "kind": "xui"}, {"name": "ROUTER", "kind": "router"}]
+    targets = [
+        {"name": "MSK", "kind": "xui"},
+        {"name": "ROUTER", "kind": "router"},
+        {"name": "VM-ROUTER", "kind": "router", "restart_cmd": "sudo -n systemctl restart xray"},
+    ]
     golden = {"geoip.dat": {"sha": "a" * 16}, "geosite.dat": {"sha": "b" * 16}}
     plan = ugf.render_plan(targets, golden)
     assert "MSK" in plan and "ROUTER" in plan and "geoip.dat" in plan
+    assert "xkeen -restart" in plan and "sudo -n systemctl restart xray" in plan
+
+
+def test_apply_router_nonroot_custom_restart_and_rollback(tmp_path):
+    t = {
+        "name": "VM-ROUTER",
+        "kind": "router",
+        "ssh": {"host": "192.168.1.1", "port": 22, "user": "router"},
+        "geo_dir": "/usr/local/share/xray",
+        "sudo_password": "PW",
+        "restart_cmd": "sudo -n systemctl restart xray",
+    }
+    golden = {
+        "geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+        "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")},
+    }
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+
+    # Happy path: non-root apply uses sudo -S and custom restart_cmd
+    d = FakeDeps()
+    d.box = {"/usr/local/share/xray/ip.dat": b"OLD_IP", "/usr/local/share/xray/geo.dat": b"OLD_GEO"}
+    r = ugf.apply_router(t, golden, force=False, deps=d)
+    assert r["ok"], r["msg"]
+    assert d.box["/usr/local/share/xray/ip.dat"] == b"NEW_IP"
+    assert any(cmd.startswith("sudo -S") and sd == "PW" for cmd, sd in d.exec_log)
+    assert any(cmd == "sudo -n systemctl restart xray" for cmd, _ in d.exec_log)
+
+    # Rollback path: xray down after restart restores via sudo -S and re-runs custom restart_cmd
+    d2 = FakeDeps()
+    d2.box = {"/usr/local/share/xray/ip.dat": b"OLD_IP", "/usr/local/share/xray/geo.dat": b"OLD_GEO"}
+    d2.xray_alive = False
+    r2 = ugf.apply_router(t, golden, force=False, deps=d2)
+    assert r2["ok"] is False and "rolled back" in r2["msg"]
+    assert d2.box["/usr/local/share/xray/ip.dat"] == b"OLD_IP"
+    restore_cmds = [(c, sd) for c, sd in d2.exec_log if ".bak" in c and "|| true" in c]
+    assert restore_cmds and all(c.startswith("sudo -S") and sd == "PW" for c, sd in restore_cmds)
+    assert sum(1 for cmd, _ in d2.exec_log if cmd == "sudo -n systemctl restart xray") == 2

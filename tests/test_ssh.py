@@ -195,16 +195,16 @@ def test_ssh_connect_uses_jump_and_closes_jump_client(monkeypatch):
 
     monkeypatch.setattr(paramiko, "SSHClient", lambda: FakeClient())
     spec = {
-        "host": "2.29.128.8",
+        "host": "203.0.113.20",
         "port": 53908,
         "user": "seedmon",
-        "jump": {"host": "38.180.164.100", "port": 53908, "user": "seedmon"},
+        "jump": {"host": "198.51.100.10", "port": 53908, "user": "seedmon"},
     }
     c = ugf.ssh_connect(spec)
-    assert ("connect", "38.180.164.100", 53908, None) in events
-    assert ("open_channel", "direct-tcpip", ("2.29.128.8", 53908)) in events
-    assert ("connect", "2.29.128.8", 53908, "JUMP_CHAN") in events
+    assert ("connect", "198.51.100.10", 53908, None) in events
+    assert ("open_channel", "direct-tcpip", ("203.0.113.20", 53908)) in events
+    assert ("connect", "203.0.113.20", 53908, "JUMP_CHAN") in events
     c.close()
-    assert ("close", "2.29.128.8") in events
-    assert ("close", "38.180.164.100") in events
+    assert ("close", "203.0.113.20") in events
+    assert ("close", "198.51.100.10") in events
 

@@ -20,22 +20,29 @@ var youtubeKW = []string{"youtube", "youtu.be", "ytimg", "googlevideo", "withyou
 var extraDomains = []string{
 	"rulate.ru", "hentailib.me", "mangalib.me", "cdnlibs.org", "hentaicdn.org",
 	"shlib.life", "ranobelib.me", "bllate.org", "z.ai", "computop-paygate.com",
-	// International ByteDance / TikTok CDN, attribution & mobile API domains (omitted from
-	// dlc.dat:TIKTOK because upstream keeps them in BYTEDANCE alongside ~900 CN-only domains):
-	"bytedapm.com", "ttcdn-us.com",
+	// International ByteDance / TikTok CDN & mobile API domains omitted from dlc.dat:TIKTOK
+	// (upstream keeps them in BYTEDANCE alongside ~900 CN-only domains):
 	"ibyteimg.com", "ibytedtos.com", "bytetos.com", "byteeffecttos-g.com",
 	"bytegecko-i18n.com", "byteigtm.com", "ibytedapm.com", "byteintl.com",
 	"byteintlapi.com", "byteicdn.com", "bytednsdoc.com", "bytefcdn-oversea.com",
-	"bytewadm.com", "snssdk.com", "pstatp.com", "sgpstatp.com",
+	"snssdk.com", "pstatp.com", "sgpstatp.com",
 	"amemv.com", "bytedance.com",
-	"roovza-launches.appsflyersdk.com", "roovza.inapps.appsflyersdk.com",
-	"roovza.launches.appsflyersdk.com", "roovza.skadsdk.appsflyersdk.com",
 }
 
-var directDomains = []string{"grabcad.com"}
+var directDomains = []string{
+	"grabcad.com",
+	// RU IoT endpoints resolving to RU IPs but otherwise shadowed by broader mi.com/miui.com/lgthinq.com in DOMAINS:
+	"ru-ha.mqtt.io.mi.com", "ru.ha.api.io.mi.com", "ru-v3-global.market.miui.com",
+	"common.iot.ruic.lgthinq.com",
+}
 
 // dlc.dat sections copied into DIRECT.
-var directDlcSections = []string{"AVITO", "ALIBABA"}
+var directDlcSections = []string{
+	"AVITO", "ALIBABA",
+	"YANDEX", "VK", "OZON", "WILDBERRIES", "SBER", "SBERBANK",
+	"MAILRU", "CATEGORY-GOV-RU", "KINOPOISK", "RUTUBE", "2GIS", "DZEN",
+	"ROSTELECOM", "MEGAFON",
+}
 
 // Public ByteDance / TikTok IPv4 subnets (AS396986, AS138699, AS11983 + TikTok Live/CDN)
 // omitted from upstream zkeenip.dat; injected into the IP section in main().
@@ -54,7 +61,7 @@ var publicExtraIPs = []string{
 }
 
 // Single hosts/CIDRs appended to the IP section (bare IP → /32). Personal infra IPs are NOT
-// hardcoded — supply them via --extra-ips (e.g. from a GitHub Secret in CI), see scripts/README.md.
+// hardcoded — supply them via --extra-ips (e.g. from a GitHub Secret in CI).
 var extraIPs = []string{}
 
 // Single hosts/CIDRs appended to the YOUTUBE section (bare IP → /32) — YouTube unlock IPs
@@ -63,7 +70,7 @@ var extraIPs = []string{}
 var extraYouTubeIPs = []string{}
 
 // Additional dlc.dat sections to inject into DOMAINS (by name)
-var injectSections = []string{"EHENTAI", "GOOGLE-DEEPMIND", "TIKTOK"}
+var injectSections = []string{"EHENTAI", "GOOGLE-DEEPMIND", "TIKTOK", "REDDIT"}
 
 // copyRule maps a dedicated output section to the dlc.dat sections copied into
 // it. Ordered slice — map iteration would make output non-deterministic.
@@ -86,6 +93,7 @@ const (
 	sectionDomains = "DOMAINS"
 	sectionYouTube = "YOUTUBE"
 	sectionIP      = "IP"
+	sectionRU      = "RU"
 	sectionGemini  = "GEMINI"
 	sectionReddit  = "REDDIT"
 	sectionDirect  = "DIRECT"
@@ -107,7 +115,10 @@ func isYouTube(d *router.Domain) bool {
 func loadListFile(path string) []string {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		if os.IsNotExist(err) {
+			return nil
+		}
+		check(err, "read list "+path)
 	}
 	var out []string
 	for _, l := range strings.Split(string(b), "\n") {
@@ -551,26 +562,34 @@ func addDirectSection(merged *router.GeoSiteList, dlc *router.GeoSiteList, domai
 func patchZkeenip(zkeenip *router.GeoIPList) *router.GeoIPList {
 	fmt.Printf("  Input: %d sections\n", len(zkeenip.Entry))
 
-	var filtered []*router.GeoIP
-	for _, e := range zkeenip.Entry {
-		if dropSections[strings.ToUpper(e.CountryCode)] {
-			fmt.Printf("    Drop: %s (%d CIDRs)\n", e.CountryCode, len(e.Cidr))
-		} else {
-			filtered = append(filtered, e)
-		}
-	}
-
 	ip := &router.GeoIP{CountryCode: sectionIP}
 	yt := &router.GeoIP{CountryCode: sectionYouTube}
+	ru := &router.GeoIP{CountryCode: sectionRU}
 	var v4, v6 int
-	for _, e := range filtered {
+	for _, e := range zkeenip.Entry {
+		code := strings.ToUpper(e.CountryCode)
+		if code == sectionRU {
+			for _, c := range e.Cidr {
+				if len(c.Ip) != 4 {
+					v6++
+					continue
+				}
+				v4++
+				ru.Cidr = append(ru.Cidr, c)
+			}
+			continue
+		}
+		if dropSections[code] {
+			fmt.Printf("    Drop: %s (%d CIDRs)\n", e.CountryCode, len(e.Cidr))
+			continue
+		}
 		for _, c := range e.Cidr {
 			if len(c.Ip) != 4 {
 				v6++
 				continue
 			}
 			v4++
-			if strings.ToUpper(e.CountryCode) == sectionYouTube {
+			if code == sectionYouTube {
 				yt.Cidr = append(yt.Cidr, c)
 			} else {
 				ip.Cidr = append(ip.Cidr, c)
@@ -594,10 +613,16 @@ func patchZkeenip(zkeenip *router.GeoIPList) *router.GeoIPList {
 
 	ip.Cidr = dedupCIDRs(ip.Cidr)
 	yt.Cidr = dedupCIDRs(yt.Cidr)
+	ru.Cidr = dedupCIDRs(ru.Cidr)
+
+	entries := []*router.GeoIP{ip, yt}
+	if len(ru.Cidr) > 0 {
+		entries = append(entries, ru)
+	}
 
 	fmt.Printf("  IPv4 kept: %d, IPv6 dropped: %d\n", v4, v6)
-	fmt.Printf("  IP: %d, YOUTUBE: %d\n", len(ip.Cidr), len(yt.Cidr))
-	return &router.GeoIPList{Entry: []*router.GeoIP{ip, yt}}
+	fmt.Printf("  IP: %d, YOUTUBE: %d, RU: %d\n", len(ip.Cidr), len(yt.Cidr), len(ru.Cidr))
+	return &router.GeoIPList{Entry: entries}
 }
 
 // ── Dedup helpers ──
@@ -685,9 +710,10 @@ func overlapCount(a, b []*router.Domain) int {
 // ── Generic helpers ──
 
 func download(url string) ([]byte, error) {
+	client := &http.Client{Timeout: 60 * time.Second}
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
-		resp, err := http.Get(url)
+		resp, err := client.Get(url)
 		if err != nil {
 			lastErr = err
 			if attempt < 3 {

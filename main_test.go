@@ -390,3 +390,31 @@ func TestAddDirectSection_EmptyCreatesEmptySection(t *testing.T) {
 		t.Fatalf("expected empty domains, got %d", len(out.Entry[0].Domain))
 	}
 }
+
+func TestPatchZkeenip_ExportsRUSection(t *testing.T) {
+	zkeenip := &router.GeoIPList{Entry: []*router.GeoIP{
+		{CountryCode: "YOUTUBE", Cidr: []*router.CIDR{
+			{Ip: []byte{172, 217, 16, 142}, Prefix: 32},
+		}},
+		{CountryCode: "CLOUDFLARE", Cidr: []*router.CIDR{
+			{Ip: []byte{1, 1, 1, 0}, Prefix: 24},
+		}},
+		{CountryCode: "RU", Cidr: []*router.CIDR{
+			{Ip: []byte{77, 88, 55, 0}, Prefix: 24},
+			{Ip: []byte{77, 88, 55, 0}, Prefix: 24}, // duplicate must collapse
+		}},
+		{CountryCode: "CN", Cidr: []*router.CIDR{
+			{Ip: []byte{0, 0, 0, 0}, Prefix: 32},
+		}},
+	}}
+
+	var out *router.GeoIPList
+	captureStdout(t, func() { out = patchZkeenip(zkeenip) })
+
+	if len(out.Entry) != 3 || out.Entry[0].CountryCode != sectionIP || out.Entry[1].CountryCode != sectionYouTube || out.Entry[2].CountryCode != sectionRU {
+		t.Fatalf("sections = %+v, want [IP YOUTUBE RU]", out.Entry)
+	}
+	if len(out.Entry[0].Cidr) != 1 || len(out.Entry[1].Cidr) != 1 || len(out.Entry[2].Cidr) != 1 {
+		t.Fatalf("counts IP=%d YT=%d RU=%d, want 1/1/1", len(out.Entry[0].Cidr), len(out.Entry[1].Cidr), len(out.Entry[2].Cidr))
+	}
+}
