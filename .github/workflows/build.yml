@@ -42,28 +42,29 @@ jobs:
           mkdir -p output
           go run . -out ./output ${EXTRA_IPS:+--extra-ips "$EXTRA_IPS"} ${EXTRA_YOUTUBE_IPS:+--extra-youtube-ips "$EXTRA_YOUTUBE_IPS"} ${EXTRA_DOMAINS:+--extra-domains "$EXTRA_DOMAINS"} ${EXTRA_DIRECT_DOMAINS:+--extra-direct-domains "$EXTRA_DIRECT_DOMAINS"}
 
-      - name: Rename for release
+      - name: Rename and checksum for release
         run: |
           cp output/merged.dat output/geosite.dat
           cp output/zkeenip-patched.dat output/geoip.dat
+          (cd output && sha256sum geosite.dat geoip.dat > SHA256SUMS)
+          cat output/SHA256SUMS
 
-      - name: Delete previous release
+      - name: Publish release atomically
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG=$(date +%Y%m%d)
-          gh release delete "$TAG" --yes || true
-          git tag -d "$TAG" || true
-          git push origin ":refs/tags/$TAG" || true
-
-      - name: Create release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG=$(date +%Y%m%d)
+          TAG=$(date -u +%Y%m%d-%H%M%S)
           gh release create "$TAG" \
             output/geosite.dat \
             output/geoip.dat \
+            output/SHA256SUMS \
             --title "$TAG" \
-            --latest \
+            --draft \
             --generate-notes
+          ASSET_COUNT=$(gh release view "$TAG" --json assets --jq '.assets | length')
+          test "$ASSET_COUNT" -eq 3
+          gh release edit "$TAG" --draft=false --latest
+          # Keep the 10 most recent releases; never delete before replacement is live.
+          gh release list --limit 30 --json tagName --jq '.[10:][].tagName' | while read -r old; do
+            [ -n "$old" ] && gh release delete "$old" --yes --cleanup-tag || true
+          done

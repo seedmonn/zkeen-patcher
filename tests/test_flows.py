@@ -517,3 +517,31 @@ def test_apply_router_nonroot_custom_restart_and_rollback(tmp_path):
     restore_cmds = [(c, sd) for c, sd in d2.exec_log if ".bak" in c and "|| true" in c]
     assert restore_cmds and all(c.startswith("sudo -S") and sd == "PW" for c, sd in restore_cmds)
     assert sum(1 for cmd, _ in d2.exec_log if cmd == "sudo -n systemctl restart xray") == 2
+
+
+def test_apply_xui_retry_does_not_skip_pending_reload(tmp_path):
+    t = {"name": "SPB", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "seedmon"},
+         "geo_dir": "/d", "sudo_password": "PW", "panel": {"base": "b", "token": "t"}}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    d.restart_ok = False
+    r1 = ugf.apply_xui(t, golden, force=False, deps=d)
+    assert r1["ok"] is False and r1.get("needs_reload") is True
+    # Next run: files on disk match golden SHA, but force_reload=True forces restart!
+    d.restart_ok = True
+    d.exec_log.clear()
+    r2 = ugf.apply_xui(t, golden, force=False, deps=d, force_reload=True)
+    assert r2["ok"] is True and "pending reload completed" in r2["msg"]
+    assert any("pgrep" in c for c, _ in d.exec_log)
+
+
+def test_pending_reload_state_roundtrip(tmp_path):
+    sf = str(tmp_path / "pending.json")
+    assert ugf.load_pending_reloads(sf) == set()
+    ugf.save_pending_reloads(sf, {"BEGET", "ROUTER"})
+    assert ugf.load_pending_reloads(sf) == {"BEGET", "ROUTER"}
+    ugf.save_pending_reloads(sf, set())
+    assert ugf.load_pending_reloads(sf) == set()

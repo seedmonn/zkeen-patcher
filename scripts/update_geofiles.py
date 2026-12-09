@@ -3,6 +3,7 @@
 from __future__ import annotations
 import json, os, shlex, hashlib, argparse
 
+RELEASE_API_URL = "https://api.github.com/repos/seedmonn/zkeen-patcher/releases/latest"
 RELEASE_URLS = {
     "geoip.dat": "https://github.com/seedmonn/zkeen-patcher/releases/latest/download/geoip.dat",
     "geosite.dat": "https://github.com/seedmonn/zkeen-patcher/releases/latest/download/geosite.dat",
@@ -10,6 +11,7 @@ RELEASE_URLS = {
 FILE_MAP = [("ip.dat", "geoip.dat"), ("geo.dat", "geosite.dat")]  # (remote_name, release_name)
 DEFAULT_MIN_SIZE = 10240
 DEFAULT_MIRROR_TIMEOUT = 30
+DEFAULT_STATE_FILE = os.path.expanduser("~/.local/state/geo-pusher/pending-reload.json")
 
 class UpdateError(Exception):
     pass
@@ -128,7 +130,49 @@ def filter_targets(targets, only):
     want = {x.strip().upper() for x in only.split(",") if x.strip()}
     return [t for t in targets if t["name"].upper() in want]
 
-def download_release(urls, dest_dir, min_size, fetch):
+def resolve_release_assets(api_url, fetch, want_names=None):
+    """Resolve latest release ONCE so both .dat files come from one pinned tag.
+
+    Returns (tag, urls_dict, expected_shas_dict). Expected SHA256 digests are
+    populated from GitHub asset 'digest' fields or a companion SHA256SUMS asset.
+    """
+    if want_names is None:
+        want_names = [rel for _, rel in FILE_MAP]
+    data, status = fetch(api_url)
+    if status != 200:
+        raise UpdateError(f"release metadata HTTP {status} from {api_url}")
+    try:
+        meta = json.loads(data.decode("utf-8"))
+    except Exception as e:
+        raise UpdateError(f"invalid release metadata JSON: {e}")
+    tag = meta.get("tag_name") or "unknown"
+    assets = {a.get("name"): a for a in meta.get("assets", []) if isinstance(a, dict)}
+    urls = {}
+    expected_shas = {}
+    for name in want_names:
+        a = assets.get(name)
+        if not a or not a.get("browser_download_url"):
+            raise UpdateError(f"release {tag} missing asset {name}")
+        urls[name] = a["browser_download_url"]
+        dig = a.get("digest") or ""
+        if isinstance(dig, str) and dig.startswith("sha256:") and len(dig) == 71:
+            expected_shas[name] = dig[7:].lower()
+    # Fallback to SHA256SUMS asset if API digest missing for any required file
+    if len(expected_shas) < len(want_names) and "SHA256SUMS" in assets:
+        sums_url = assets["SHA256SUMS"].get("browser_download_url")
+        if sums_url:
+            sdata, sstatus = fetch(sums_url)
+            if sstatus == 200:
+                for line in sdata.decode("utf-8", errors="replace").splitlines():
+                    parts = line.strip().split()
+                    if len(parts) >= 2 and len(parts[0]) == 64:
+                        fname = os.path.basename(parts[1].lstrip("*"))
+                        if fname in want_names and fname not in expected_shas:
+                            expected_shas[fname] = parts[0].lower()
+    return tag, urls, expected_shas
+
+
+def download_release(urls, dest_dir, min_size, fetch, expected_shas=None):
     golden = {}
     for name, url in urls.items():
         data, status = fetch(url)
@@ -136,22 +180,28 @@ def download_release(urls, dest_dir, min_size, fetch):
             raise UpdateError(f"{name}: HTTP {status} fetching {url}")
         if len(data) < min_size:
             raise UpdateError(f"{name}: too small ({len(data)} < {min_size})")
+        sha = sha256_bytes(data)
+        if expected_shas and name in expected_shas and sha != expected_shas[name]:
+            raise UpdateError(f"{name}: SHA256 mismatch (got {sha[:12]} != expected {expected_shas[name][:12]})")
         path = os.path.join(dest_dir, name)
         with open(path, "wb") as f:
             f.write(data)
-        golden[name] = {"path": path, "sha": sha256_bytes(data), "size": len(data)}
+        golden[name] = {"path": path, "sha": sha, "size": len(data)}
     return golden
 
 def _http_fetch(url):
     import requests
-    r = requests.get(url, timeout=60)
+    headers = {"User-Agent": "zkeen-patcher-geo-pusher"}
+    if "api.github.com" in url:
+        headers["Accept"] = "application/vnd.github+json"
+    r = requests.get(url, headers=headers, timeout=60)
     return (r.content, r.status_code)
 
-def restart_xray(base, token, post, timeout=5):
+def restart_xray(base, token, post, timeout=5, verify=True):
     headers = {"Authorization": f"Bearer {token}"}
     for url in restart_urls(base):
         try:
-            text, status = post(url, headers=headers, data=b"", verify=False, timeout=timeout)
+            text, status = post(url, headers=headers, data=b"", verify=verify, timeout=timeout)
         except Exception:
             continue
         if status == 404:
@@ -226,7 +276,10 @@ def ssh_connect(spec, attempts=4):
     last = None
     for i in range(attempts):
         c = paramiko.SSHClient()
-        c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        c.load_system_host_keys()
+        if spec.get("known_hosts"):
+            c.load_host_keys(os.path.expanduser(spec["known_hosts"]))
+        c.set_missing_host_key_policy(paramiko.RejectPolicy())
         jump_client = None
         try:
             sock = None
@@ -257,15 +310,17 @@ def ssh_connect(spec, attempts=4):
                             pass
                 c.close = _close_with_jump
             return c
-        except paramiko.AuthenticationException:
+        except (paramiko.AuthenticationException, paramiko.BadHostKeyException):
             if jump_client is not None:
                 try: jump_client.close()
                 except Exception: pass
-            raise  # config error — never retry
+            raise  # config or host-key verification error — never retry
         except (paramiko.SSHException, EOFError, OSError) as e:
             if jump_client is not None:
                 try: jump_client.close()
                 except Exception: pass
+            if isinstance(e, paramiko.SSHException) and "not found in known_hosts" in str(e):
+                raise  # unknown host key — never retry
             last = e
             if i < attempts - 1:
                 print(f"  [ssh] {spec['user']}@{spec['host']}:{spec['port']} handshake failed ({type(e).__name__}), retry {i+2}/{attempts}…")
@@ -314,13 +369,33 @@ def remote_sha256(client, path):
     token = out.split()[0]
     return token if all(c in "0123456789abcdef" for c in token) and len(token) == 64 else (out.split("=")[-1].strip() or None)
 
+def load_pending_reloads(path):
+    if not path or not os.path.exists(path):
+        return set()
+    try:
+        data = json.load(open(path, "r"))
+        return set(data.get("pending", []))
+    except Exception:
+        return set()
+
+
+def save_pending_reloads(path, pending):
+    if not path:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump({"pending": sorted(pending)}, f, indent=2)
+    os.replace(tmp, path)
+
+
 class Deps:
     """Real I/O backend. Tests pass a fake with the same methods."""
     ssh_connect = staticmethod(ssh_connect)
     ssh_exec = staticmethod(ssh_exec)
     ssh_upload = staticmethod(ssh_upload)
     remote_sha256 = staticmethod(remote_sha256)
-    restart_xray = staticmethod(lambda base, token, post=_http_post: restart_xray(base, token, post))
+    restart_xray = staticmethod(lambda base, token, post=_http_post, verify=True: restart_xray(base, token, post, verify=verify))
     restart_container = staticmethod(lambda client, name, deps=None: restart_container(client, name, deps or Deps))
     wait_mirror = staticmethod(lambda mirror, golden, timeout, get=_http_get, sleep=time.sleep: wait_mirror(mirror, golden, timeout, get, sleep))
     sleep = staticmethod(time.sleep)
@@ -365,9 +440,10 @@ def _record_apply_result(applied, remote, gsha, pre_sha, post_sha, rc, name, err
     applied.pop(remote, None)
     raise UpdateError(f"{name}: post-write {remote} SHA mismatch")
 
-def apply_xui(t, golden, force, deps, no_restart=False):
+def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False):
     name, geo_dir, user = t["name"], t["geo_dir"], t["ssh"]["user"]
     sudo_pw = t.get("sudo_password")
+    panel_verify = t["panel"].get("verify", True)
     applied = {}
     client = None
     try:
@@ -391,11 +467,14 @@ def apply_xui(t, golden, force, deps, no_restart=False):
                 applied[remote] = gsha
             post_sha = deps.remote_sha256(client, tgt)
             _record_apply_result(applied, remote, gsha, pre_sha, post_sha, rc, name, err)
-        if not applied:
+        if not applied and not force_reload:
             return {"ok": True, "msg": f"{name}: up to date (sha match)", "sha": {}}
         if no_restart:
             return {"ok": True, "msg": f"{name}: updated {','.join(applied)} (--no-restart; core not restarted)", "sha": applied}
-        ok = deps.restart_xray(t["panel"]["base"], t["panel"]["token"])
+        try:
+            ok = deps.restart_xray(t["panel"]["base"], t["panel"]["token"], verify=panel_verify)
+        except TypeError:
+            ok = deps.restart_xray(t["panel"]["base"], t["panel"]["token"])
         restarted_via = "xray restarted"
         if not ok:
             # Fallback to SSH restart if panel API failed (e.g. non-standard panel port blocked by DPI)
@@ -407,15 +486,19 @@ def apply_xui(t, golden, force, deps, no_restart=False):
                 ok = True
                 restarted_via = "xray restarted (via ssh fallback)"
         if not ok:
-            return {"ok": False, "msg": f"{name}: restart API failed; files written but xray NOT restarted", "sha": applied}
+            return {"ok": False, "msg": f"{name}: restart API failed; files written but xray NOT restarted", "sha": applied, "needs_reload": True}
         deps.sleep(5)
         if _post_check_xray(deps, client):
-            return {"ok": True, "msg": f"{name}: updated {','.join(applied)} + {restarted_via}", "sha": applied}
+            what = f"updated {','.join(applied)}" if applied else "pending reload completed"
+            return {"ok": True, "msg": f"{name}: {what} + {restarted_via}", "sha": applied}
         # rollback — only files written this run; restoring untouched files
         # would clobber them with a stale .bak left over from a prior apply.
         for remote in applied:
             _restore(client, deps, geo_dir, remote, user=user, sudo_pw=sudo_pw)
-        deps.restart_xray(t["panel"]["base"], t["panel"]["token"])
+        try:
+            deps.restart_xray(t["panel"]["base"], t["panel"]["token"], verify=panel_verify)
+        except TypeError:
+            deps.restart_xray(t["panel"]["base"], t["panel"]["token"])
         deps.sleep(3)
         return {"ok": False, "msg": f"{name}: xray down after update; rolled back", "sha": applied}
     except Exception as e:
@@ -434,7 +517,7 @@ def apply_xui(t, golden, force, deps, no_restart=False):
             try: client.close()
             except Exception: pass
 
-def apply_router(t, golden, force, deps, no_restart=False):
+def apply_router(t, golden, force, deps, no_restart=False, force_reload=False):
     name, geo_dir = t["name"], t["geo_dir"]
     user = t["ssh"].get("user", "root")
     sudo_pw = t.get("sudo_password")
@@ -459,16 +542,17 @@ def apply_router(t, golden, force, deps, no_restart=False):
                 applied[remote] = gsha
             post_sha = deps.remote_sha256(client, tgt)
             _record_apply_result(applied, remote, gsha, pre_sha, post_sha, rc, name, err)
-        if not applied:
+        if not applied and not force_reload:
             return {"ok": True, "msg": f"{name}: up to date", "sha": {}}
         if no_restart:
             return {"ok": True, "msg": f"{name}: updated {','.join(applied)} (--no-restart; core not restarted)", "sha": applied}
         rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
         if rc != 0:
-            return {"ok": False, "msg": f"{name}: {restart_cmd} failed (rc={rc}); files written but core NOT restarted", "sha": applied}
+            return {"ok": False, "msg": f"{name}: {restart_cmd} failed (rc={rc}); files written but core NOT restarted", "sha": applied, "needs_reload": True}
         deps.sleep(5)
         if _post_check_xray(deps, client):
-            return {"ok": True, "msg": f"{name}: updated + router xray restarted", "sha": applied}
+            what = "updated" if applied else "pending reload completed"
+            return {"ok": True, "msg": f"{name}: {what} + router xray restarted", "sha": applied}
         # rollback — only files written this run (see apply_xui note).
         for remote in applied:
             _restore(client, deps, geo_dir, remote, user=user, sudo_pw=sudo_pw)
@@ -535,6 +619,7 @@ def format_summary(results):
 def main(argv=None):
     p = argparse.ArgumentParser(description="Update geo .dat on all targets and reload.")
     p.add_argument("--config", default=os.path.expanduser("~/.config/zkeen-patcher/targets.json"))
+    p.add_argument("--state-file", default=DEFAULT_STATE_FILE, help="path for pending-reload marker state")
     p.add_argument("--only", help="comma-separated target names")
     p.add_argument("--force", action="store_true", help="apply even if SHA already matches")
     p.add_argument("--no-restart", action="store_true")
@@ -558,12 +643,15 @@ def main(argv=None):
         print("config errors:\n" + "\n".join(errors))
         return 1
 
+    pending_reloads = load_pending_reloads(args.state_file)
     import tempfile
     with tempfile.TemporaryDirectory(prefix="zkeen-geo-") as tmp:
         try:
-            golden = download_release(RELEASE_URLS, tmp, min_size, _http_fetch)
+            tag, pinned_urls, expected_shas = resolve_release_assets(RELEASE_API_URL, _http_fetch)
+            golden = download_release(pinned_urls, tmp, min_size, _http_fetch, expected_shas=expected_shas)
         except UpdateError as e:
             print(f"preflight FAILED: {e}"); return 1
+        print(f"release: {tag}")
         print(render_plan(targets, golden))
         if args.dry_run:
             print("(dry-run)"); return 0
@@ -574,10 +662,20 @@ def main(argv=None):
                 print(f"✓ {t['name']}: skipped (--no-restart; mirror needs restart to fetch)")
                 results.append({"name": t["name"], "ok": True})
                 continue
-            if t["kind"] == "xui":      r = apply_xui(t, golden, args.force, deps, no_restart=args.no_restart)
-            elif t["kind"] == "router": r = apply_router(t, golden, args.force, deps, no_restart=args.no_restart)
-            elif t["kind"] == "docker-updater": r = apply_mirror(t, golden, deps, mirror_timeout=mirror_timeout)
-            else: r = {"ok": False, "msg": f"{t['name']}: unknown kind", "sha": {}}
+            need_reload = t["name"] in pending_reloads
+            if t["kind"] == "xui":
+                r = apply_xui(t, golden, args.force, deps, no_restart=args.no_restart, force_reload=need_reload)
+            elif t["kind"] == "router":
+                r = apply_router(t, golden, args.force, deps, no_restart=args.no_restart, force_reload=need_reload)
+            elif t["kind"] == "docker-updater":
+                r = apply_mirror(t, golden, deps, mirror_timeout=mirror_timeout)
+            else:
+                r = {"ok": False, "msg": f"{t['name']}: unknown kind", "sha": {}}
+            if r.get("needs_reload"):
+                pending_reloads.add(t["name"])
+            elif r["ok"] and not args.no_restart:
+                pending_reloads.discard(t["name"])
+            save_pending_reloads(args.state_file, pending_reloads)
             mark = "✓" if r["ok"] else "✗"
             print(f"{mark} {r['msg']}")
             results.append({"name": t["name"], "ok": r["ok"]})

@@ -4,7 +4,7 @@ import update_geofiles as ugf
 def test_restart_xray_first_url_success():
     def post(url, headers, data, verify, timeout):
         assert headers["Authorization"] == "Bearer TOK"
-        assert verify is False
+        assert verify is True
         return ('{"success":true}', 200) if "panel/api" in url else ('{"success":false}', 200)
     assert ugf.restart_xray("https://h/abc", "TOK", post) is True
 

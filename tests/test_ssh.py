@@ -41,11 +41,17 @@ import paramiko
 
 def _fake_client_factory(connect_fn):
     """SSHClient fake whose connect() calls connect_fn(attempt_number)."""
-    state = {"n": 0}
+    state = {"n": 0, "loaded_system": False, "policy": None}
 
     class FakeClient:
+        def load_system_host_keys(self):
+            state["loaded_system"] = True
+
+        def load_host_keys(self, path):
+            state["loaded_custom"] = path
+
         def set_missing_host_key_policy(self, p):
-            pass
+            state["policy"] = p
 
         def connect(self, **kw):
             state["n"] += 1
@@ -180,8 +186,11 @@ def test_ssh_connect_uses_jump_and_closes_jump_client(monkeypatch):
         def __init__(self):
             self.host = None
 
+        def load_system_host_keys(self):
+            events.append(("load_system_host_keys",))
+
         def set_missing_host_key_policy(self, p):
-            pass
+            assert isinstance(p, paramiko.RejectPolicy)
 
         def connect(self, **kw):
             self.host = kw["hostname"]
@@ -207,4 +216,19 @@ def test_ssh_connect_uses_jump_and_closes_jump_client(monkeypatch):
     c.close()
     assert ("close", "203.0.113.20") in events
     assert ("close", "198.51.100.10") in events
+
+
+def test_ssh_connect_enforces_reject_policy_and_no_retry_on_unknown_host_key(monkeypatch):
+    monkeypatch.setattr(ugf.time, "sleep", lambda *a, **k: None)
+
+    def cb(n):
+        raise paramiko.SSHException("Server '198.51.100.10' not found in known_hosts")
+
+    FakeClient, state = _fake_client_factory(cb)
+    monkeypatch.setattr(paramiko, "SSHClient", lambda: FakeClient())
+    with pytest.raises(paramiko.SSHException, match="not found in known_hosts"):
+        ugf.ssh_connect({"host": "198.51.100.10", "port": 22, "user": "root"})
+    assert state["loaded_system"] is True
+    assert isinstance(state["policy"], paramiko.RejectPolicy)
+    assert state["n"] == 1  # host key rejection must fail fast without retry
 
