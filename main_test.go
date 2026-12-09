@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"io"
 	"os"
-	"reflect"
 	"testing"
 
 	router "github.com/v2fly/v2ray-core/v5/app/router/routercommon"
@@ -122,7 +121,7 @@ func TestPatchZkeenip_ExtraYouTubeIPsGoToYouTubeSection(t *testing.T) {
 }
 
 // captureStdout runs fn with os.Stdout redirected into a pipe and returns what
-// it printed — copyDlcSections logs its progress to stdout, and tests capture
+// it printed — patcher helpers log their progress to stdout, and tests capture
 // (and discard) it to keep `go test` output clean. The deferred restore also
 // runs when fn fails the test via t.Fatalf (runtime.Goexit).
 func captureStdout(t *testing.T, fn func()) string {
@@ -157,24 +156,13 @@ func captureStdout(t *testing.T, fn func()) string {
 	return captured.String()
 }
 
-func TestCopyDlcSections_VerbatimInTableOrder(t *testing.T) {
+func TestInjectExtra_IncludesDeepmindAndRedditInDomains(t *testing.T) {
 	dlc := &router.GeoSiteList{Entry: []*router.GeoSite{
 		{CountryCode: "GOOGLE-DEEPMIND", Domain: []*router.Domain{
-			{Type: router.Domain_Plain, Value: "deepmind.google"},
-			{Type: router.Domain_RootDomain, Value: "generativelanguage.googleapis.com"},
+			{Type: router.Domain_RootDomain, Value: "gemini.google.com"},
 		}},
-		{CountryCode: "Reddit", Domain: []*router.Domain{ // lowercase name must still match
+		{CountryCode: "REDDIT", Domain: []*router.Domain{
 			{Type: router.Domain_RootDomain, Value: "reddit.com"},
-			{Type: router.Domain_RootDomain, Value: "reddit.com"}, // duplicate survives: no dedup
-			{Type: router.Domain_RootDomain, Value: "redd.it"},
-		}},
-		{CountryCode: "AVITO", Domain: []*router.Domain{
-			{Type: router.Domain_RootDomain, Value: "avito.ru"},
-			{Type: router.Domain_Plain, Value: "avito.st"},
-		}},
-		{CountryCode: "ALIBABA", Domain: []*router.Domain{
-			{Type: router.Domain_RootDomain, Value: "taobao.com"},
-			{Type: router.Domain_Plain, Value: "aliexpress.com"},
 		}},
 	}}
 	merged := &router.GeoSiteList{Entry: []*router.GeoSite{
@@ -185,78 +173,20 @@ func TestCopyDlcSections_VerbatimInTableOrder(t *testing.T) {
 
 	var out *router.GeoSiteList
 	captureStdout(t, func() {
-		out = copyDlcSections(merged, dlc, copySections)
+		out = injectExtra(merged, dlc, injectSections, nil)
 	})
 
-	var names []string
-	for _, e := range out.Entry {
-		names = append(names, e.CountryCode)
+	if len(out.Entry) != 1 || out.Entry[0].CountryCode != sectionDomains {
+		t.Fatalf("expected only DOMAINS section, got %+v", out.Entry)
 	}
-	if want := []string{sectionDomains, sectionGemini, sectionReddit}; !reflect.DeepEqual(names, want) {
-		t.Fatalf("section order = %v, want %v", names, want)
+	got := map[string]bool{}
+	for _, d := range out.Entry[0].Domain {
+		got[d.Value] = true
 	}
-	gem := out.Entry[1]
-	if len(gem.Domain) != 2 ||
-		gem.Domain[0].Type != router.Domain_Plain || gem.Domain[0].Value != "deepmind.google" ||
-		gem.Domain[1].Type != router.Domain_RootDomain || gem.Domain[1].Value != "generativelanguage.googleapis.com" {
-		t.Fatalf("GEMINI domains = %+v, want verbatim deepmind list with Type preserved (Plain, RootDomain)", gem.Domain)
-	}
-	red := out.Entry[2]
-	if len(red.Domain) != 3 ||
-		red.Domain[0].Type != router.Domain_RootDomain || red.Domain[0].Value != "reddit.com" ||
-		red.Domain[1].Type != router.Domain_RootDomain ||
-		red.Domain[2].Type != router.Domain_RootDomain || red.Domain[2].Value != "redd.it" {
-		t.Fatalf("REDDIT domains = %+v, want verbatim reddit list incl. duplicate (no dedup, Type preserved)", red.Domain)
-	}
-	if d := out.Entry[0]; len(d.Domain) != 1 || d.Domain[0].Value != "example.com" {
-		t.Fatalf("DOMAINS must be untouched, got %+v", d.Domain)
-	}
-}
-
-func TestCopyDlcSections_MissingSourceCreatesEmptySection(t *testing.T) {
-	dlc := &router.GeoSiteList{Entry: []*router.GeoSite{
-		{CountryCode: "UNRELATED", Domain: []*router.Domain{
-			{Type: router.Domain_RootDomain, Value: "example.org"},
-		}},
-	}}
-	merged := &router.GeoSiteList{}
-
-	var out *router.GeoSiteList
-	captureStdout(t, func() {
-		out = copyDlcSections(merged, dlc, copySections)
-	})
-
-	if len(out.Entry) != len(copySections) {
-		t.Fatalf("sections = %d, want %d (one per table row)", len(out.Entry), len(copySections))
-	}
-	for i, e := range out.Entry {
-		if e.CountryCode != copySections[i].target {
-			t.Fatalf("section %d name = %q, want %q — the empty section exists so the geosite category is referencable", i, e.CountryCode, copySections[i].target)
+	for _, want := range []string{"example.com", "gemini.google.com", "reddit.com"} {
+		if !got[want] {
+			t.Fatalf("DOMAINS missing %q, got %+v", want, out.Entry[0].Domain)
 		}
-		if len(e.Domain) != 0 {
-			t.Fatalf("%s: expected empty section when source missing, got %d domains", e.CountryCode, len(e.Domain))
-		}
-	}
-}
-
-func TestCopyDlcSections_NormalizesSourceNames(t *testing.T) {
-	dlc := &router.GeoSiteList{Entry: []*router.GeoSite{
-		{CountryCode: "Reddit", Domain: []*router.Domain{
-			{Type: router.Domain_RootDomain, Value: "reddit.com"},
-		}},
-	}}
-	rules := []copyRule{{sectionReddit, []string{" reddit "}}} // padded, lowercase: must still match "Reddit"
-
-	var out *router.GeoSiteList
-	captureStdout(t, func() {
-		out = copyDlcSections(&router.GeoSiteList{}, dlc, rules)
-	})
-
-	if len(out.Entry) != 1 || out.Entry[0].CountryCode != sectionReddit {
-		t.Fatalf("sections = %d, want 1 REDDIT section", len(out.Entry))
-	}
-	if len(out.Entry[0].Domain) != 1 || out.Entry[0].Domain[0].Value != "reddit.com" {
-		t.Fatalf("REDDIT domains = %+v, want source name ToUpper+TrimSpace to match 'Reddit' section", out.Entry[0].Domain)
 	}
 }
 

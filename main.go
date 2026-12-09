@@ -72,19 +72,6 @@ var extraYouTubeIPs = []string{}
 // Additional dlc.dat sections to inject into DOMAINS (by name)
 var injectSections = []string{"EHENTAI", "GOOGLE-DEEPMIND", "TIKTOK", "REDDIT"}
 
-// copyRule maps a dedicated output section to the dlc.dat sections copied into
-// it. Ordered slice — map iteration would make output non-deterministic.
-type copyRule struct {
-	target  string
-	sources []string
-}
-
-// dlc.dat sections copied verbatim (no dedup) into dedicated output sections.
-var copySections = []copyRule{
-	{sectionGemini, []string{"GOOGLE-DEEPMIND"}},
-	{sectionReddit, []string{"REDDIT"}},
-}
-
 var dropSections = map[string]bool{
 	"BYPASS": true, "CN": true, "RU": true,
 }
@@ -94,8 +81,6 @@ const (
 	sectionYouTube = "YOUTUBE"
 	sectionIP      = "IP"
 	sectionRU      = "RU"
-	sectionGemini  = "GEMINI"
-	sectionReddit  = "REDDIT"
 	sectionDirect  = "DIRECT"
 )
 
@@ -174,7 +159,7 @@ func main() {
 	}
 
 	// kinopoisk: ротируемые редирект-домены кинопортала (lists/kinopoisk.txt).
-	// Файл обновляет бот kinokino-tracker (mini-pc): новый домен заменяет старый,
+	// Файл обновляет бот kinokino-tracker (VM 113 bots): новый домен заменяет старый,
 	// push триггерит эту сборку, домены всегда входят в основную секцию DOMAINS.
 	if kinopoisk := loadListFile("lists/kinopoisk.txt"); len(kinopoisk) > 0 {
 		fmt.Printf("kinopoisk: %d domain(s) → DOMAINS: %v\n", len(kinopoisk), kinopoisk)
@@ -218,21 +203,13 @@ func main() {
 	fmt.Println("\n=== Step 4: inject extra sections + domains ===")
 	merged = injectExtra(merged, dlc, sections, extraDomains)
 
-	// ── Step 5: copy dlc sections verbatim into separate sections ──
-	copyNames := make([]string, len(copySections))
-	for i, r := range copySections {
-		copyNames[i] = r.target
-	}
-	fmt.Printf("\n=== Step 5: copy verbatim sections (%s) ===\n", strings.Join(copyNames, ", "))
-	merged = copyDlcSections(merged, dlc, copySections)
-
-	// ── Step 6: add DIRECT section ──
-	fmt.Println("\n=== Step 6: add DIRECT section ===")
+	// ── Step 5: add DIRECT section ──
+	fmt.Println("\n=== Step 5: add DIRECT section ===")
 	merged = addDirectSection(merged, dlc, directDomains, directDlcSections)
 	writeGeoSite(merged, *outputDir+"/merged.dat")
 
-	// ── Step 7: zkeenip-patched.dat ──
-	fmt.Println("\n=== Step 7: zkeenip → zkeenip-patched ===")
+	// ── Step 6: zkeenip-patched.dat ──
+	fmt.Println("\n=== Step 6: zkeenip → zkeenip-patched ===")
 	zkeenipPatched := patchZkeenip(zkeenip)
 	writeGeoIP(zkeenipPatched, *outputDir+"/zkeenip-patched.dat")
 
@@ -467,33 +444,7 @@ func injectExtra(merged *router.GeoSiteList, dlc *router.GeoSiteList, sectionNam
 	return merged
 }
 
-// copyDlcSections appends one output section per rule, copying the domains of
-// every matching dlc section verbatim (no dedup). A rule whose sources are all
-// absent from dlc still yields an (empty) section: XRay errors on routing
-// rules that reference a nonexistent geosite category.
-func copyDlcSections(merged *router.GeoSiteList, dlc *router.GeoSiteList, rules []copyRule) *router.GeoSiteList {
-	for _, rule := range rules {
-		want := map[string]bool{}
-		for _, n := range rule.sources {
-			want[strings.ToUpper(strings.TrimSpace(n))] = true
-		}
-		out := &router.GeoSite{CountryCode: rule.target}
-		for _, e := range dlc.Entry {
-			if !want[strings.ToUpper(e.CountryCode)] {
-				continue
-			}
-			out.Domain = append(out.Domain, e.Domain...)
-			fmt.Printf("  %s <- %s (%d domains, verbatim — no dedup)\n", rule.target, e.CountryCode, len(e.Domain))
-		}
-		if len(out.Domain) == 0 {
-			fmt.Printf("  ✗ %s — not found in dlc.dat\n", strings.Join(rule.sources, ", "))
-		}
-		merged.Entry = append(merged.Entry, out)
-	}
-	return merged
-}
-
-// ── Step 6: add DIRECT section ──
+// ── Step 5: add DIRECT section ──
 
 func addDirectSection(merged *router.GeoSiteList, dlc *router.GeoSiteList, domains []string, dlcSections []string) *router.GeoSiteList {
 	directSet := make(map[string]bool)
@@ -557,7 +508,7 @@ func addDirectSection(merged *router.GeoSiteList, dlc *router.GeoSiteList, domai
 	return merged
 }
 
-// ── Step 7: patch zkeenip.dat ──
+// ── Step 6: patch zkeenip.dat ──
 
 func patchZkeenip(zkeenip *router.GeoIPList) *router.GeoIPList {
 	fmt.Printf("  Input: %d sections\n", len(zkeenip.Entry))
