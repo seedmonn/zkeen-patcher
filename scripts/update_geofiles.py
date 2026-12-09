@@ -477,11 +477,18 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False):
             ok = deps.restart_xray(t["panel"]["base"], t["panel"]["token"])
         restarted_via = "xray restarted"
         if not ok:
-            # Fallback to SSH restart if panel API failed (e.g. non-standard panel port blocked by DPI)
+            # Fallback to SSH restart if panel API failed (e.g. non-standard panel port blocked by DPI).
+            # Do NOT reuse loop-scoped `stdin` from build_apply_command: force_reload with
+            # already-golden files skips the apply loop entirely, leaving `stdin` unbound
+            # and crashing this fallback with NameError before systemctl can run.
             restart_cmd = "systemctl restart x-ui"
             if needs_sudo(user):
                 restart_cmd = f"sudo -S -p '' {restart_cmd}"
-            rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if stdin else None))
+            rc, _, _ = deps.ssh_exec(
+                client,
+                restart_cmd,
+                stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None),
+            )
             if rc == 0:
                 ok = True
                 restarted_via = "xray restarted (via ssh fallback)"

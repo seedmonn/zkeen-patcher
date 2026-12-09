@@ -538,6 +538,29 @@ def test_apply_xui_retry_does_not_skip_pending_reload(tmp_path):
     assert any("pgrep" in c for c, _ in d.exec_log)
 
 
+def test_apply_xui_force_reload_ssh_fallback_without_apply(tmp_path):
+    # Regression: pending-reload retry with already-golden files skips the apply
+    # loop, so loop-scoped `stdin` from build_apply_command is never set. Panel
+    # restart failure must still reach SSH systemctl fallback (with sudo pw for
+    # non-root) — not NameError on unbound `stdin`.
+    t = {"name": "SPB", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "seedmon"},
+         "geo_dir": "/d", "sudo_password": "PW", "panel": {"base": "b", "token": "t"}}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    d.box = {"/d/ip.dat": b"NEW_IP", "/d/geo.dat": b"NEW_GEO"}
+    d.restart_ok = False
+    d.systemctl_restart_ok = True
+    r = ugf.apply_xui(t, golden, force=False, deps=d, force_reload=True)
+    assert r["ok"] is True, r["msg"]
+    assert "pending reload completed" in r["msg"]
+    assert "ssh fallback" in r["msg"]
+    assert any("systemctl restart x-ui" in c for c, _ in d.exec_log)
+    assert any(sd == "PW" for c, sd in d.exec_log if "systemctl restart x-ui" in c)
+
+
 def test_pending_reload_state_roundtrip(tmp_path):
     sf = str(tmp_path / "pending.json")
     assert ugf.load_pending_reloads(sf) == set()
