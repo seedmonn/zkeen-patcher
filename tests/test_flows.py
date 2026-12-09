@@ -12,6 +12,8 @@ class FakeDeps:
         self.systemctl_restart_ok = None
         self.xkeen_rc = 0
         self.apply_rc = 0  # non-zero simulates sudo/mv failure without touching the box
+        # Raise from ssh_exec when cmd matches this substring (restart-phase faults).
+        self.exec_raise_on = None
 
     def ssh_connect(self, spec): return "CLIENT"
 
@@ -25,6 +27,8 @@ class FakeDeps:
 
     def ssh_exec(self, client, cmd, stdin_data=None):
         self.exec_log.append((cmd, stdin_data))
+        if self.exec_raise_on and self.exec_raise_on in cmd:
+            raise ugf.UpdateError(f"ssh_exec timed out after 60s: {cmd}")
         # simulate apply: tmp path written via upload; mv moves it into box path
         rc, out = 0, ""
         if "systemctl restart x-ui" in cmd:
@@ -174,6 +178,36 @@ def test_apply_router_restart_fails_returns_false(tmp_path):
     assert r["ok"] is False
     assert "xkeen -restart failed" in r["msg"] and "rc=2" in r["msg"]
     assert d.box["/opt/etc/xray/dat/ip.dat"] == b"NEW_IP"  # files written, not rolled back
+
+
+def test_apply_router_restart_exception_keeps_files(tmp_path):
+    # Regression: after a successful geo write, ssh_exec timeout / jump drop during
+    # restart_cmd (e.g. Debian `systemctl restart xray`) must soft-fail and KEEP
+    # the new files — same contract as rc!=0. Mid-apply except-path rollback is wrong.
+    t = {
+        "name": "VM-ROUTER",
+        "kind": "router",
+        "ssh": {"host": "192.168.1.1", "port": 22, "user": "router"},
+        "geo_dir": "/usr/local/share/xray",
+        "sudo_password": "PW",
+        "restart_cmd": "sudo -n systemctl restart xray",
+    }
+    golden = {
+        "geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+        "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")},
+    }
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    d.box = {"/usr/local/share/xray/ip.dat": b"OLD_IP", "/usr/local/share/xray/geo.dat": b"OLD_GEO"}
+    d.exec_raise_on = "systemctl restart xray"
+    r = ugf.apply_router(t, golden, force=False, deps=d)
+    assert r["ok"] is False, r["msg"]
+    assert "files written but core NOT restarted" in r["msg"]
+    assert "rolled back" not in r["msg"]
+    assert d.box["/usr/local/share/xray/ip.dat"] == b"NEW_IP"
+    assert d.box["/usr/local/share/xray/geo.dat"] == b"NEW_GEO"
+    assert not any(".bak" in c and "|| true" in c for c, _ in d.exec_log)
 
 
 def test_apply_router_rollback_when_xray_down(tmp_path):

@@ -463,7 +463,16 @@ def apply_router(t, golden, force, deps, no_restart=False):
             return {"ok": True, "msg": f"{name}: up to date", "sha": {}}
         if no_restart:
             return {"ok": True, "msg": f"{name}: updated {','.join(applied)} (--no-restart; core not restarted)", "sha": applied}
-        rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
+        # Restart is post-apply: timeouts/jump drops must soft-fail like rc!=0
+        # (keep new files). Letting ssh_exec exceptions hit the mid-apply except
+        # path would roll back good geo after a successful write.
+        try:
+            rc, _, _ = deps.ssh_exec(
+                client, restart_cmd,
+                stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None),
+            )
+        except Exception as e:
+            return {"ok": False, "msg": f"{name}: {restart_cmd} failed ({e}); files written but core NOT restarted", "sha": applied}
         if rc != 0:
             return {"ok": False, "msg": f"{name}: {restart_cmd} failed (rc={rc}); files written but core NOT restarted", "sha": applied}
         deps.sleep(5)
