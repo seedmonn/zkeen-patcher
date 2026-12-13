@@ -358,3 +358,98 @@ func TestPatchZkeenip_ExportsRUSection(t *testing.T) {
 		t.Fatalf("counts IP=%d YT=%d RU=%d, want 1/1/1", len(out.Entry[0].Cidr), len(out.Entry[1].Cidr), len(out.Entry[2].Cidr))
 	}
 }
+
+func TestValidateBuildOutputs_FailClosed(t *testing.T) {
+	makeDomains := func(n int) []*router.Domain {
+		out := make([]*router.Domain, n)
+		for i := range out {
+			out[i] = &router.Domain{Type: router.Domain_RootDomain, Value: "d" + string(rune('a'+(i%26))) + ".example"}
+		}
+		return out
+	}
+	makeCIDRs := func(n int) []*router.CIDR {
+		out := make([]*router.CIDR, n)
+		for i := range out {
+			out[i] = &router.CIDR{Ip: []byte{10, byte(i >> 8), byte(i & 0xff), 0}, Prefix: 24}
+		}
+		return out
+	}
+	validSite := &router.GeoSiteList{Entry: []*router.GeoSite{
+		{CountryCode: sectionDomains, Domain: makeDomains(120)},
+		{CountryCode: sectionYouTube, Domain: makeDomains(20)},
+		{CountryCode: sectionDirect, Domain: makeDomains(60)},
+	}}
+	validIP := &router.GeoIPList{Entry: []*router.GeoIP{
+		{CountryCode: sectionIP, Cidr: makeCIDRs(150)},
+		{CountryCode: sectionYouTube, Cidr: makeCIDRs(4)},
+		{CountryCode: sectionRU, Cidr: makeCIDRs(120)},
+	}}
+	if err := validateBuildOutputs(validSite, validIP, 30); err != nil {
+		t.Fatalf("expected valid build to pass, got: %v", err)
+	}
+	// Hardcoded extraIPs (30) must not hide empty upstream IP list (30 < 30+100)
+	onlyHardcodedIP := &router.GeoIPList{Entry: []*router.GeoIP{
+		{CountryCode: sectionIP, Cidr: makeCIDRs(30)},
+		{CountryCode: sectionYouTube, Cidr: makeCIDRs(4)},
+		{CountryCode: sectionRU, Cidr: makeCIDRs(120)},
+	}}
+	if err := validateBuildOutputs(validSite, onlyHardcodedIP, 30); err == nil {
+		t.Fatalf("expected error when IP only contains hardcoded extras")
+	}
+	// Missing RU section must fail closed
+	missingRU := &router.GeoIPList{Entry: []*router.GeoIP{
+		{CountryCode: sectionIP, Cidr: makeCIDRs(150)},
+		{CountryCode: sectionYouTube, Cidr: makeCIDRs(4)},
+	}}
+	if err := validateBuildOutputs(validSite, missingRU, 30); err == nil {
+		t.Fatalf("expected error when RU section is missing")
+	}
+	// Empty YOUTUBE geosite must fail closed
+	emptyYT := &router.GeoSiteList{Entry: []*router.GeoSite{
+		{CountryCode: sectionDomains, Domain: makeDomains(120)},
+		{CountryCode: sectionYouTube, Domain: nil},
+		{CountryCode: sectionDirect, Domain: makeDomains(60)},
+	}}
+	if err := validateBuildOutputs(emptyYT, validIP, 30); err == nil {
+		t.Fatalf("expected error when YOUTUBE geosite is empty")
+	}
+}
+
+func TestSuffixOverlapCount_DetectsSubsumedSubdomains(t *testing.T) {
+	domains := []*router.Domain{
+		{Type: router.Domain_RootDomain, Value: "googleapis.com"},
+		{Type: router.Domain_RootDomain, Value: "mi.com"},
+	}
+	yt := []*router.Domain{
+		{Type: router.Domain_RootDomain, Value: "jnn-pa.googleapis.com"},
+		{Type: router.Domain_RootDomain, Value: "youtube.com"},
+	}
+	direct := []*router.Domain{
+		{Type: router.Domain_RootDomain, Value: "ru-ha.mqtt.io.mi.com"},
+		{Type: router.Domain_RootDomain, Value: "ru.hlth.io.mi.com"},
+		{Type: router.Domain_RootDomain, Value: "www.happ.su"},
+	}
+	exactYT, suffixYT := suffixOverlapCount(domains, yt)
+	if exactYT != 0 || suffixYT != 1 {
+		t.Fatalf("DOMAINS vs YOUTUBE: got exact=%d suffix=%d, want exact=0 suffix=1", exactYT, suffixYT)
+	}
+	exactDir, suffixDir := suffixOverlapCount(domains, direct)
+	if exactDir != 0 || suffixDir != 2 {
+		t.Fatalf("DOMAINS vs DIRECT: got exact=%d suffix=%d, want exact=0 suffix=2", exactDir, suffixDir)
+	}
+}
+
+func TestLoadRequiredListFile_RejectsMissingOrEmpty(t *testing.T) {
+	if _, err := loadRequiredListFile("/nonexistent/lists/kinopoisk.txt"); err == nil {
+		t.Fatalf("expected error for missing required list")
+	}
+	f, err := os.CreateTemp(t.TempDir(), "empty-*.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("# comment only\n\n")
+	f.Close()
+	if _, err := loadRequiredListFile(f.Name()); err == nil {
+		t.Fatalf("expected error for empty required list")
+	}
+}

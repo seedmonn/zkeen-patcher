@@ -99,6 +99,24 @@ func isYouTube(d *router.Domain) bool {
 	return false
 }
 
+// loadRequiredListFile reads a mandatory domain list (must exist and contain >=1 entry).
+func loadRequiredListFile(path string) ([]string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("required list %s unreadable: %w", path, err)
+	}
+	var out []string
+	for _, l := range strings.Split(string(b), "\n") {
+		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "#") {
+			out = append(out, l)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("required list %s is empty", path)
+	}
+	return out, nil
+}
+
 // loadListFile читает простой список домёнов: одна строка = один домен,
 // пустые строки и '#'-комментарии пропускаются. Отсутствие файла — не ошибка
 // (например, запуск из другого каталога).
@@ -166,10 +184,10 @@ func main() {
 	// kinopoisk: ротируемые редирект-домены кинопортала (lists/kinopoisk.txt).
 	// Файл обновляет бот kinokino-tracker (VM 113 bots): новый домен заменяет старый,
 	// push триггерит эту сборку, домены всегда входят в основную секцию DOMAINS.
-	if kinopoisk := loadListFile("lists/kinopoisk.txt"); len(kinopoisk) > 0 {
-		fmt.Printf("kinopoisk: %d domain(s) → DOMAINS: %v\n", len(kinopoisk), kinopoisk)
-		extraDomains = append(kinopoisk, extraDomains...)
-	}
+	kinopoisk, err := loadRequiredListFile("lists/kinopoisk.txt")
+	check(err, "load required kinopoisk list")
+	fmt.Printf("kinopoisk: %d domain(s) → DOMAINS: %v\n", len(kinopoisk), kinopoisk)
+	extraDomains = append(kinopoisk, extraDomains...)
 
 	if directList := loadListFile("lists/direct.txt"); len(directList) > 0 {
 		fmt.Printf("direct list: %d domain(s) → DIRECT: %v\n", len(directList), directList)
@@ -211,11 +229,17 @@ func main() {
 	// ── Step 5: add DIRECT section ──
 	fmt.Println("\n=== Step 5: add DIRECT section ===")
 	merged = addDirectSection(merged, dlc, directDomains, directDlcSections)
-	writeGeoSite(merged, *outputDir+"/merged.dat")
 
 	// ── Step 6: zkeenip-patched.dat ──
 	fmt.Println("\n=== Step 6: zkeenip → zkeenip-patched ===")
 	zkeenipPatched := patchZkeenip(zkeenip)
+
+	// ── Step 7: Fail-closed output validation (before publishing .dat pair) ──
+	fmt.Println("\n=== Step 7: Validate build outputs ===")
+	check(validateBuildOutputs(merged, zkeenipPatched, len(extraIPs)), "validate build outputs")
+	fmt.Println("  All required sections and minimum rule counts verified ✓")
+
+	writeGeoSite(merged, *outputDir+"/merged.dat")
 	writeGeoIP(zkeenipPatched, *outputDir+"/zkeenip-patched.dat")
 
 	fmt.Println("\n=== Done ===")
@@ -431,19 +455,22 @@ func injectExtra(merged *router.GeoSiteList, dlc *router.GeoSiteList, sectionNam
 		}
 	}
 
-	fmt.Println("  Cross-section check:")
-	hasOverlap := false
+	fmt.Println("  Cross-section check (exact + suffix subsumption):")
+	hasExact := false
 	for i := 0; i < len(merged.Entry); i++ {
 		for j := i + 1; j < len(merged.Entry); j++ {
-			count := overlapCount(merged.Entry[i].Domain, merged.Entry[j].Domain)
-			if count > 0 {
-				fmt.Printf("    %s ∩ %s = %d overlaps\n", merged.Entry[i].CountryCode, merged.Entry[j].CountryCode, count)
-				hasOverlap = true
+			exact, suffix := suffixOverlapCount(merged.Entry[i].Domain, merged.Entry[j].Domain)
+			if exact > 0 || suffix > 0 {
+				fmt.Printf("    %s ∩ %s = exact:%d, suffix:%d (suffix resolved by Xray rule order)\n",
+					merged.Entry[i].CountryCode, merged.Entry[j].CountryCode, exact, suffix)
+				if exact > 0 {
+					hasExact = true
+				}
 			}
 		}
 	}
-	if !hasOverlap {
-		fmt.Println("    0 overlaps ✓")
+	if !hasExact {
+		fmt.Println("    0 exact overlaps ✓")
 	}
 
 	return merged
@@ -650,17 +677,104 @@ func parseExtraIP(s string) (*router.CIDR, error) {
 }
 
 func overlapCount(a, b []*router.Domain) int {
-	set := map[string]bool{}
+	exact, _ := suffixOverlapCount(a, b)
+	return exact
+}
+
+func isDomainSubsumedByRoot(candidate, root string) bool {
+	return len(candidate) > len(root) && strings.HasSuffix(candidate, "."+root)
+}
+
+// suffixOverlapCount returns (exactKeyOverlaps, suffixSubsumptionOverlaps) between two
+// geosite sections. RootDomain rules (e.g. googleapis.com, mi.com) subsume more-specific
+// subdomains (e.g. jnn-pa.googleapis.com, ru-ha.mqtt.io.mi.com) in other sections.
+func suffixOverlapCount(a, b []*router.Domain) (int, int) {
+	exactSet := map[string]bool{}
+	rootsA := map[string]bool{}
 	for _, d := range a {
-		set[domainKey(d)] = true
-	}
-	count := 0
-	for _, d := range b {
-		if set[domainKey(d)] {
-			count++
+		exactSet[domainKey(d)] = true
+		if d.Type == router.Domain_RootDomain {
+			rootsA[strings.ToLower(d.Value)] = true
 		}
 	}
-	return count
+	rootsB := map[string]bool{}
+	for _, d := range b {
+		if d.Type == router.Domain_RootDomain {
+			rootsB[strings.ToLower(d.Value)] = true
+		}
+	}
+
+	hasRootAncestor := func(val string, roots map[string]bool) bool {
+		val = strings.ToLower(val)
+		for idx := strings.IndexByte(val, '.'); idx != -1; idx = strings.IndexByte(val, '.') {
+			val = val[idx+1:]
+			if roots[val] {
+				return true
+			}
+		}
+		return false
+	}
+
+	exact := 0
+	suffix := 0
+	for _, d := range b {
+		if exactSet[domainKey(d)] {
+			exact++
+			continue
+		}
+		if (d.Type == router.Domain_RootDomain || d.Type == router.Domain_Full) && hasRootAncestor(d.Value, rootsA) {
+			suffix++
+		}
+	}
+	for _, d := range a {
+		if (d.Type == router.Domain_RootDomain || d.Type == router.Domain_Full) && hasRootAncestor(d.Value, rootsB) {
+			suffix++
+		}
+	}
+	return exact, suffix
+}
+
+// validateBuildOutputs enforces fail-closed minimums for all required sections so an
+// upstream fetch/parse outage or hardcoded extraIPs can never publish an incomplete pair.
+func validateBuildOutputs(geosite *router.GeoSiteList, geoip *router.GeoIPList, extraIPCount int) error {
+	if geosite == nil {
+		return fmt.Errorf("geosite output is nil")
+	}
+	if geoip == nil {
+		return fmt.Errorf("geoip output is nil")
+	}
+	siteCounts := map[string]int{}
+	for _, e := range geosite.Entry {
+		siteCounts[strings.ToUpper(e.CountryCode)] = len(e.Domain)
+	}
+	for _, req := range []struct {
+		name string
+		min  int
+	}{
+		{sectionDomains, 100},
+		{sectionYouTube, 10},
+		{sectionDirect, 50},
+	} {
+		if siteCounts[req.name] < req.min {
+			return fmt.Errorf("geosite section %s too small (%d < %d)", req.name, siteCounts[req.name], req.min)
+		}
+	}
+
+	ipCounts := map[string]int{}
+	for _, e := range geoip.Entry {
+		ipCounts[strings.ToUpper(e.CountryCode)] = len(e.Cidr)
+	}
+	minIP := extraIPCount + 100
+	if ipCounts[sectionIP] < minIP {
+		return fmt.Errorf("geoip section %s too small (%d < %d; upstream IP list may be empty)", sectionIP, ipCounts[sectionIP], minIP)
+	}
+	if ipCounts[sectionYouTube] < 1 {
+		return fmt.Errorf("geoip section %s is empty", sectionYouTube)
+	}
+	if ipCounts[sectionRU] < 100 {
+		return fmt.Errorf("geoip section %s missing or too small (%d < 100)", sectionRU, ipCounts[sectionRU])
+	}
+	return nil
 }
 
 // ── Generic helpers ──
