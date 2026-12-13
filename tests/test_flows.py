@@ -34,6 +34,8 @@ class FakeDeps:
         elif cmd.startswith("sudo -S") or cmd.startswith("sudo -n sh -c") or cmd.startswith("sh -c"):
             # rollback restore: "set -e; [ -f <bak> ]; mv -f <bak> <tgt>"
             is_restore = bool(re.search(r"mv -f \S+\.bak\b", cmd))
+            # rollback remove (pre_sha was None): "rm -f <tgt> <bak>" with no mv
+            is_remove = (not is_restore) and bool(re.search(r"\brm -f\b", cmd)) and "mv -f" not in cmd
             if is_restore:
                 if self.restore_rc != 0:
                     return self.restore_rc, "", "mv: restore failed"
@@ -42,18 +44,24 @@ class FakeDeps:
                     self.box[m.group(2)] = self.box[m.group(1)]
                 else:
                     return 1, "", "missing .bak"
+            elif is_remove:
+                for path in re.findall(r"(/(?:[^;\s'\"]+))", cmd):
+                    if path.endswith(".dat") or path.endswith(".dat.bak"):
+                        self.box.pop(path, None)
             elif self.apply_rc != 0:
                 # Failed apply must not mutate the box (no bak refresh, no mv).
                 return self.apply_rc, "", "sudo: apply failed"
             else:
-                # parse "cp -f <tgt> <bak>" (backup creation); [^;\s] avoids trailing ';'
-                mcp = re.search(r"cp -f ([^;\s]+) ([^;\s]+)", cmd)
-                if mcp and mcp.group(1) in self.box:
-                    self.box[mcp.group(2)] = self.box[mcp.group(1)]
-                # parse "mv -f <tmp> <target>"
+                # parse "mv -f <tmp> <target>" and mirror apply bak semantics:
+                # refresh bak if live exists, else drop stale bak.
                 m = re.search(r"mv -f ([^;\s'\"]+) ([^;\s'\"]+)", cmd)
                 if m:
                     tmp, tgt = m.group(1), m.group(2)
+                    bak = f"{tgt}.bak"
+                    if tgt in self.box:
+                        self.box[bak] = self.box[tgt]
+                    else:
+                        self.box.pop(bak, None)
                     self.box[tgt] = self.uploads.get(tmp, b"")
         elif "pgrep" in cmd:
             alive = self.xray_alive_seq.pop(0) if self.xray_alive_seq else self.xray_alive
@@ -627,3 +635,25 @@ def test_apply_xui_reports_rollback_failed_when_restore_or_xray_fails(tmp_path):
     assert "ROLLBACK FAILED" in r["msg"]
     assert r.get("rollback_verified") is False
     assert r.get("needs_reload") is True
+
+
+def test_apply_xui_missing_live_does_not_restore_stale_bak(tmp_path):
+    # Regression: `rm geo_dir/*.dat` leaves `*.dat.bak`. Apply with missing live
+    # must clear that bak; xray-down rollback must remove the new file — not
+    # revive prior-generation bak and report rollback_verified.
+    t = {"name": "MSK", "kind": "xui", "ssh": {"host": "h", "port": 22, "user": "root"},
+         "geo_dir": "/d", "panel": {"base": "https://h:8443/p", "token": "t"}}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    d.box = {"/d/ip.dat.bak": b"STALE_IP", "/d/geo.dat.bak": b"STALE_GEO"}
+    d.xray_alive_seq = [False, True]
+    r = ugf.apply_xui(t, golden, force=False, deps=d)
+    assert r["ok"] is False
+    assert "rolled back (verified)" in r["msg"] and r.get("rollback_verified") is True
+    assert "/d/ip.dat" not in d.box and "/d/geo.dat" not in d.box
+    assert "/d/ip.dat.bak" not in d.box and "/d/geo.dat.bak" not in d.box
+    assert not any(re.search(r"mv -f \S+\.bak\b", c) for c, _ in d.exec_log)
+    assert any(re.search(r"\brm -f\b", c) and "mv -f" not in c for c, _ in d.exec_log)

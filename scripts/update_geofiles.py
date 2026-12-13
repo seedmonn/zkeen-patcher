@@ -106,8 +106,11 @@ def build_apply_command(geo_dir, remote_name, tmp_path, user, has_sudo_pw=True):
     # exists, cp MUST refresh .bak before mv — the old "cp || true" allowed
     # mv to fail while chmod/chown still returned 0, and exception-path
     # rollback then revived a stale .bak over the untouched live file.
+    # If live is missing, rm any leftover .bak: `rm *.dat` leaves `*.dat.bak`,
+    # and a later rollback must not revive that prior-generation content.
     inner = (f"set -e; "
-             f"if [ -f {shlex.quote(target)} ]; then cp -f {shlex.quote(target)} {shlex.quote(bak)}; fi; "
+             f"if [ -f {shlex.quote(target)} ]; then cp -f {shlex.quote(target)} {shlex.quote(bak)}; "
+             f"else rm -f {shlex.quote(bak)}; fi; "
              f"mv -f {shlex.quote(tmp_path)} {shlex.quote(target)}; "
              f"chmod 644 {shlex.quote(target)}; "
              f"chown root:root {shlex.quote(target)}")
@@ -124,6 +127,17 @@ def build_restore_command(geo_dir, remote_name, user, has_sudo_pw=True):
     bak = f"{geo_dir}/{remote_name}.bak"
     tgt = f"{geo_dir}/{remote_name}"
     inner = f"set -e; [ -f {shlex.quote(bak)} ]; mv -f {shlex.quote(bak)} {shlex.quote(tgt)}"
+    if not needs_sudo(user):
+        return (f"sh -c {shlex.quote(inner)}", None)
+    if not has_sudo_pw:
+        return (f"sudo -n sh -c {shlex.quote(inner)}", None)
+    return (f"sudo -S -p '' sh -c {shlex.quote(inner)}", "PW")
+
+def build_remove_command(geo_dir, remote_name, user, has_sudo_pw=True):
+    """Remove a file that did not exist before this apply (no prior .bak to trust)."""
+    tgt = f"{geo_dir}/{remote_name}"
+    bak = f"{tgt}.bak"
+    inner = f"set -e; rm -f {shlex.quote(tgt)} {shlex.quote(bak)}"
     if not needs_sudo(user):
         return (f"sh -c {shlex.quote(inner)}", None)
     if not has_sudo_pw:
@@ -427,15 +441,29 @@ def _post_check_xray(deps, client):
     return out.strip() != ""
 
 def _restore(client, deps, geo_dir, remote_name, user="root", sudo_pw=None, expected_sha=None):
+    # pre_sha was None → live file did not exist before this apply. Removing is
+    # the only correct rollback; restoring .bak would revive a prior-generation
+    # leftover (e.g. after `rm *.dat` left `*.dat.bak`) and SHA-skip would still
+    # report "verified".
+    if expected_sha is None:
+        cmd, stdin = build_remove_command(geo_dir, remote_name, user, has_sudo_pw=bool(sudo_pw))
+        rc, _, err = deps.ssh_exec(client, cmd, stdin_data=(sudo_pw if stdin else None))
+        if rc != 0:
+            detail = err.strip()[:120] if err and err.strip() else f"rc={rc}"
+            return False, f"{remote_name}: remove failed ({detail})"
+        got_sha = deps.remote_sha256(client, f"{geo_dir}/{remote_name}")
+        if got_sha is not None:
+            return False, f"{remote_name}: still present after remove ({got_sha[:12]})"
+        return True, ""
+
     cmd, stdin = build_restore_command(geo_dir, remote_name, user, has_sudo_pw=bool(sudo_pw))
     rc, _, err = deps.ssh_exec(client, cmd, stdin_data=(sudo_pw if stdin else None))
     if rc != 0:
         detail = err.strip()[:120] if err and err.strip() else f"rc={rc}"
         return False, f"{remote_name}: restore failed ({detail})"
-    if expected_sha is not None:
-        got_sha = deps.remote_sha256(client, f"{geo_dir}/{remote_name}")
-        if got_sha != expected_sha:
-            return False, f"{remote_name}: restored SHA mismatch ({(got_sha or 'none')[:12]} != {expected_sha[:12]})"
+    got_sha = deps.remote_sha256(client, f"{geo_dir}/{remote_name}")
+    if got_sha != expected_sha:
+        return False, f"{remote_name}: restored SHA mismatch ({(got_sha or 'none')[:12]} != {expected_sha[:12]})"
     return True, ""
 
 

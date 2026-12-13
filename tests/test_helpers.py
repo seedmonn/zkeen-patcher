@@ -104,6 +104,15 @@ def test_build_apply_command_root_has_no_sudo():
     # Live file must be backed up before mv; failure must not be swallowed.
     assert "|| true" not in cmd
     assert "if [ -f /d/ip.dat ]" in cmd
+    # Missing live must clear leftover .bak (rm *.dat leaves *.dat.bak).
+    assert "else rm -f /d/ip.dat.bak" in cmd
+
+
+def test_build_remove_command_root_has_no_sudo():
+    cmd, stdin = ugf.build_remove_command("/d", "ip.dat", "root")
+    assert "sudo" not in cmd and stdin is None
+    assert "rm -f /d/ip.dat /d/ip.dat.bak" in cmd
+    assert "set -e" in cmd
 
 def test_build_apply_command_seedmon_uses_sudo_S():
     cmd, stdin = ugf.build_apply_command("/d", "ip.dat", "/tmp/x", "seedmon")
