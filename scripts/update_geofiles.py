@@ -60,6 +60,11 @@ def validate_target(t: dict) -> None:
         for k in ("base", "token"):
             if k not in t["panel"]:
                 raise UpdateError(f"target {t['name']} panel missing {k}")
+        base_url = str(t["panel"]["base"]).strip()
+        if not base_url.startswith("https://"):
+            raise UpdateError(f"target {t['name']} panel.base must use https://")
+        if t["panel"].get("verify", True) is False:
+            raise UpdateError(f"target {t['name']} panel.verify=false is forbidden")
     elif t["kind"] == "router":
         _need(t, "geo_dir")
     elif t["kind"] == "docker-updater":
@@ -114,12 +119,11 @@ def build_apply_command(geo_dir, remote_name, tmp_path, user, has_sudo_pw=True):
     return (f"sudo -S -p '' sh -c {shlex.quote(inner)}", "PW")
 
 def build_restore_command(geo_dir, remote_name, user, has_sudo_pw=True):
-    """Restore geo_dir/remote_name from its .bak. Must use sudo for non-root:
-    apply chowns targets to root:root, so a plain mv as the SSH user fails
-    silently and leaves the bad file in place while reporting 'rolled back'."""
+    """Restore geo_dir/remote_name from its .bak. Must use sudo for non-root and
+    fail with rc!=0 if .bak is missing or mv fails (never suppress with || true)."""
     bak = f"{geo_dir}/{remote_name}.bak"
     tgt = f"{geo_dir}/{remote_name}"
-    inner = f"[ -f {shlex.quote(bak)} ] && mv -f {shlex.quote(bak)} {shlex.quote(tgt)} || true"
+    inner = f"set -e; [ -f {shlex.quote(bak)} ]; mv -f {shlex.quote(bak)} {shlex.quote(tgt)}"
     if not needs_sudo(user):
         return (f"sh -c {shlex.quote(inner)}", None)
     if not has_sudo_pw:
@@ -171,20 +175,28 @@ def resolve_release_assets(api_url, fetch, want_names=None):
                         fname = os.path.basename(parts[1].lstrip("*"))
                         if fname in want_names and fname not in expected_shas:
                             expected_shas[fname] = parts[0].lower()
+    missing_shas = [name for name in want_names if name not in expected_shas]
+    if missing_shas:
+        raise UpdateError(f"release {tag} missing SHA256 digest for: {', '.join(missing_shas)}")
     return tag, urls, expected_shas
 
 
 def download_release(urls, dest_dir, min_size, fetch, expected_shas=None):
+    if not isinstance(expected_shas, dict):
+        raise UpdateError("expected_shas is required to verify release integrity")
     golden = {}
     for name, url in urls.items():
+        want_sha = expected_shas.get(name)
+        if not isinstance(want_sha, str) or len(want_sha) != 64 or not all(c in "0123456789abcdef" for c in want_sha.lower()):
+            raise UpdateError(f"{name}: missing valid expected SHA256 digest")
         data, status = fetch(url)
         if status != 200:
             raise UpdateError(f"{name}: HTTP {status} fetching {url}")
         if len(data) < min_size:
             raise UpdateError(f"{name}: too small ({len(data)} < {min_size})")
         sha = sha256_bytes(data)
-        if expected_shas and name in expected_shas and sha != expected_shas[name]:
-            raise UpdateError(f"{name}: SHA256 mismatch (got {sha[:12]} != expected {expected_shas[name][:12]})")
+        if sha != want_sha.lower():
+            raise UpdateError(f"{name}: SHA256 mismatch (got {sha[:12]} != expected {want_sha[:12]})")
         path = os.path.join(dest_dir, name)
         with open(path, "wb") as f:
             f.write(data)
@@ -414,39 +426,64 @@ def _post_check_xray(deps, client):
     rc, out, _ = deps.ssh_exec(client, "pgrep -f '[x]ray'")
     return out.strip() != ""
 
-def _restore(client, deps, geo_dir, remote_name, user="root", sudo_pw=None):
+def _restore(client, deps, geo_dir, remote_name, user="root", sudo_pw=None, expected_sha=None):
     cmd, stdin = build_restore_command(geo_dir, remote_name, user, has_sudo_pw=bool(sudo_pw))
-    deps.ssh_exec(client, cmd, stdin_data=(sudo_pw if stdin else None))
+    rc, _, err = deps.ssh_exec(client, cmd, stdin_data=(sudo_pw if stdin else None))
+    if rc != 0:
+        detail = err.strip()[:120] if err and err.strip() else f"rc={rc}"
+        return False, f"{remote_name}: restore failed ({detail})"
+    if expected_sha is not None:
+        got_sha = deps.remote_sha256(client, f"{geo_dir}/{remote_name}")
+        if got_sha != expected_sha:
+            return False, f"{remote_name}: restored SHA mismatch ({(got_sha or 'none')[:12]} != {expected_sha[:12]})"
+    return True, ""
+
+
+def _rollback_applied(client, deps, geo_dir, applied, pre_shas, user="root", sudo_pw=None):
+    errors = []
+    for remote in applied:
+        try:
+            ok, msg = _restore(
+                client, deps, geo_dir, remote, user=user, sudo_pw=sudo_pw,
+                expected_sha=pre_shas.get(remote),
+            )
+            if not ok:
+                errors.append(msg)
+        except Exception as exc:
+            errors.append(f"{remote}: {exc}")
+    return len(errors) == 0, "; ".join(errors)
+
 
 def _record_apply_result(applied, remote, gsha, pre_sha, post_sha, rc, name, err):
     """Update applied[] after an apply attempt; raise UpdateError on failure.
 
-    Under set -e, rc==0 means bak was refreshed (if live existed) and mv
-    completed — mark applied *before* callers rely on a follow-up SSH round
-    trip, so a drop during post-write SHA still rolls back. If rc==0 yet the
-    target is unchanged and not golden, un-mark so a stale .bak is not revived.
+    Never treat rc!=0 as success even if post_sha == gsha (chmod/chown may have
+    failed after mv). If bytes on disk changed (post_sha != pre_sha), keep the
+    file marked in applied[] so rollback restores its prior .bak.
     """
-    if rc == 0:
+    if post_sha != pre_sha:
         applied[remote] = gsha
-    if post_sha == gsha:
-        applied[remote] = gsha
-        return
-    if pre_sha != post_sha:
-        applied[remote] = gsha
-        raise UpdateError(f"{name}: post-write {remote} SHA mismatch")
     if rc != 0:
         detail = f": {err.strip()[:200]}" if err and err.strip() else ""
         raise UpdateError(f"{name}: apply {remote} failed (rc={rc}){detail}")
+    if post_sha == gsha:
+        applied[remote] = gsha
+        return
+    if post_sha != pre_sha:
+        raise UpdateError(f"{name}: post-write {remote} SHA mismatch")
     # rc==0 claimed success but bytes unchanged and not golden — do not
     # restore from a possibly-stale .bak.
     applied.pop(remote, None)
     raise UpdateError(f"{name}: post-write {remote} SHA mismatch")
 
-def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False):
+
+def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_before_write=None):
     name, geo_dir, user = t["name"], t["geo_dir"], t["ssh"]["user"]
     sudo_pw = t.get("sudo_password")
     panel_verify = t["panel"].get("verify", True)
     applied = {}
+    pre_shas = {}
+    reload_armed = False
     client = None
     try:
         # Connect inside try: a down host must not abort the multi-target run.
@@ -457,10 +494,14 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False):
             pre_sha = deps.remote_sha256(client, tgt)
             if should_skip_file(pre_sha, gsha, force):
                 continue
+            pre_shas[remote] = pre_sha
             tmp = f"/tmp/.zkeen.{remote}.{os.getpid()}"
             deps.ssh_upload(client, golden[rel]["path"], tmp)
             if deps.remote_sha256(client, tmp) != gsha:
                 raise UpdateError(f"{name}: uploaded {remote} SHA mismatch")
+            if not reload_armed and not no_restart and on_before_write is not None:
+                on_before_write()
+                reload_armed = True
             cmd, stdin = build_apply_command(geo_dir, remote, tmp, user, has_sudo_pw=bool(sudo_pw))
             rc, _, err = deps.ssh_exec(client, cmd, stdin_data=(sudo_pw if stdin else None))
             # Mark on rc==0 *before* post-sha so an SSH drop during verify
@@ -493,38 +534,58 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False):
         if _post_check_xray(deps, client):
             what = f"updated {','.join(applied)}" if applied else "pending reload completed"
             return {"ok": True, "msg": f"{name}: {what} + {restarted_via}", "sha": applied}
-        # rollback — only files written this run; restoring untouched files
-        # would clobber them with a stale .bak left over from a prior apply.
-        for remote in applied:
-            _restore(client, deps, geo_dir, remote, user=user, sudo_pw=sudo_pw)
+        # rollback — only files written this run; verify restored SHAs + xray health
+        rb_files_ok, rb_err = _rollback_applied(client, deps, geo_dir, applied, pre_shas, user=user, sudo_pw=sudo_pw)
         try:
-            deps.restart_xray(t["panel"]["base"], t["panel"]["token"], verify=panel_verify)
+            rb_restart_ok = deps.restart_xray(t["panel"]["base"], t["panel"]["token"], verify=panel_verify)
         except TypeError:
-            deps.restart_xray(t["panel"]["base"], t["panel"]["token"])
+            rb_restart_ok = deps.restart_xray(t["panel"]["base"], t["panel"]["token"])
+        if not rb_restart_ok:
+            restart_cmd = "systemctl restart x-ui"
+            if needs_sudo(user):
+                restart_cmd = (f"sudo -S -p '' {restart_cmd}" if sudo_pw else f"sudo -n {restart_cmd}")
+            rrc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
+            rb_restart_ok = (rrc == 0)
         deps.sleep(3)
-        return {"ok": False, "msg": f"{name}: xray down after update; rolled back", "sha": applied}
+        rb_alive = _post_check_xray(deps, client) if rb_restart_ok else False
+        if rb_files_ok and rb_restart_ok and rb_alive:
+            return {"ok": False, "msg": f"{name}: xray down after update; rolled back (verified)", "sha": applied, "rollback_verified": True}
+        reasons = []
+        if not rb_files_ok:
+            reasons.append(rb_err)
+        if not rb_restart_ok:
+            reasons.append("rollback restart failed")
+        elif not rb_alive:
+            reasons.append("xray still down after rollback")
+        return {
+            "ok": False,
+            "msg": f"{name}: xray down after update; ROLLBACK FAILED ({'; '.join(reasons)})",
+            "sha": applied,
+            "needs_reload": True,
+            "rollback_verified": False,
+        }
     except Exception as e:
         # Mid-apply failure (SHA mismatch, SSH drop, …) must not leave a
         # partial update on disk — roll back whatever this run already wrote.
-        if client is not None:
-            for remote in applied:
-                try:
-                    _restore(client, deps, geo_dir, remote, user=user, sudo_pw=sudo_pw)
-                except Exception:
-                    pass
-        suffix = "; rolled back" if applied else ""
-        return {"ok": False, "msg": f"{name}: ERROR {e}{suffix}", "sha": {}}
+        suffix = ""
+        if client is not None and applied:
+            rb_ok, rb_err = _rollback_applied(client, deps, geo_dir, applied, pre_shas, user=user, sudo_pw=sudo_pw)
+            suffix = "; rolled back (verified)" if rb_ok else f"; ROLLBACK FAILED ({rb_err})"
+        return {"ok": False, "msg": f"{name}: ERROR {e}{suffix}", "sha": {}, "needs_reload": bool(applied)}
     finally:
         if client is not None:
             try: client.close()
             except Exception: pass
 
-def apply_router(t, golden, force, deps, no_restart=False, force_reload=False):
+
+def apply_router(t, golden, force, deps, no_restart=False, force_reload=False, on_before_write=None):
     name, geo_dir = t["name"], t["geo_dir"]
     user = t["ssh"].get("user", "root")
     sudo_pw = t.get("sudo_password")
     restart_cmd = t.get("restart_cmd", "xkeen -restart")
     applied = {}
+    pre_shas = {}
+    reload_armed = False
     client = None
     try:
         client = deps.ssh_connect(t["ssh"])
@@ -534,10 +595,14 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False):
             pre_sha = deps.remote_sha256(client, tgt)
             if should_skip_file(pre_sha, gsha, force):
                 continue
+            pre_shas[remote] = pre_sha
             tmp = f"/tmp/.zkeen.{remote}.{os.getpid()}"
             deps.ssh_upload(client, golden[rel]["path"], tmp)
             if deps.remote_sha256(client, tmp) != gsha:
                 raise UpdateError(f"{name}: uploaded {remote} SHA mismatch")
+            if not reload_armed and not no_restart and on_before_write is not None:
+                on_before_write()
+                reload_armed = True
             cmd, stdin = build_apply_command(geo_dir, remote, tmp, user, has_sudo_pw=bool(sudo_pw))
             rc, _, err = deps.ssh_exec(client, cmd, stdin_data=(sudo_pw if (stdin and sudo_pw) else None))
             if rc == 0:
@@ -555,20 +620,33 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False):
         if _post_check_xray(deps, client):
             what = "updated" if applied else "pending reload completed"
             return {"ok": True, "msg": f"{name}: {what} + router xray restarted", "sha": applied}
-        # rollback — only files written this run (see apply_xui note).
-        for remote in applied:
-            _restore(client, deps, geo_dir, remote, user=user, sudo_pw=sudo_pw)
-        deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None)); deps.sleep(3)
-        return {"ok": False, "msg": f"{name}: xray down after update; rolled back", "sha": applied}
+        # rollback — only files written this run; verify restored SHAs + xray health
+        rb_files_ok, rb_err = _rollback_applied(client, deps, geo_dir, applied, pre_shas, user=user, sudo_pw=sudo_pw)
+        rrc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
+        deps.sleep(3)
+        rb_alive = _post_check_xray(deps, client) if rrc == 0 else False
+        if rb_files_ok and rrc == 0 and rb_alive:
+            return {"ok": False, "msg": f"{name}: xray down after update; rolled back (verified)", "sha": applied, "rollback_verified": True}
+        reasons = []
+        if not rb_files_ok:
+            reasons.append(rb_err)
+        if rrc != 0:
+            reasons.append(f"rollback restart rc={rrc}")
+        elif not rb_alive:
+            reasons.append("xray still down after rollback")
+        return {
+            "ok": False,
+            "msg": f"{name}: xray down after update; ROLLBACK FAILED ({'; '.join(reasons)})",
+            "sha": applied,
+            "needs_reload": True,
+            "rollback_verified": False,
+        }
     except Exception as e:
-        if client is not None:
-            for remote in applied:
-                try:
-                    _restore(client, deps, geo_dir, remote, user=user, sudo_pw=sudo_pw)
-                except Exception:
-                    pass
-        suffix = "; rolled back" if applied else ""
-        return {"ok": False, "msg": f"{name}: ERROR {e}{suffix}", "sha": {}}
+        suffix = ""
+        if client is not None and applied:
+            rb_ok, rb_err = _rollback_applied(client, deps, geo_dir, applied, pre_shas, user=user, sudo_pw=sudo_pw)
+            suffix = "; rolled back (verified)" if rb_ok else f"; ROLLBACK FAILED ({rb_err})"
+        return {"ok": False, "msg": f"{name}: ERROR {e}{suffix}", "sha": {}, "needs_reload": bool(applied)}
     finally:
         if client is not None:
             try: client.close()
@@ -665,17 +743,30 @@ def main(argv=None):
                 results.append({"name": t["name"], "ok": True})
                 continue
             need_reload = t["name"] in pending_reloads
+            def _arm_pending(_name=t["name"]):
+                pending_reloads.add(_name)
+                save_pending_reloads(args.state_file, pending_reloads)
             if t["kind"] == "xui":
-                r = apply_xui(t, golden, args.force, deps, no_restart=args.no_restart, force_reload=need_reload)
+                r = apply_xui(
+                    t, golden, args.force, deps,
+                    no_restart=args.no_restart,
+                    force_reload=need_reload,
+                    on_before_write=_arm_pending,
+                )
             elif t["kind"] == "router":
-                r = apply_router(t, golden, args.force, deps, no_restart=args.no_restart, force_reload=need_reload)
+                r = apply_router(
+                    t, golden, args.force, deps,
+                    no_restart=args.no_restart,
+                    force_reload=need_reload,
+                    on_before_write=_arm_pending,
+                )
             elif t["kind"] == "docker-updater":
                 r = apply_mirror(t, golden, deps, mirror_timeout=mirror_timeout)
             else:
                 r = {"ok": False, "msg": f"{t['name']}: unknown kind", "sha": {}}
             if r.get("needs_reload"):
                 pending_reloads.add(t["name"])
-            elif r["ok"] and not args.no_restart:
+            elif (r["ok"] and not args.no_restart) or r.get("rollback_verified"):
                 pending_reloads.discard(t["name"])
             save_pending_reloads(args.state_file, pending_reloads)
             mark = "✓" if r["ok"] else "✗"

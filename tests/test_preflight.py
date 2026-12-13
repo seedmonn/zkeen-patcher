@@ -9,21 +9,33 @@ def _fake_fetch(table):
 def test_download_release_ok():
     d = tempfile.mkdtemp()
     urls = {"geoip.dat": "U1", "geosite.dat": "U2"}
-    table = {"U1": (b"x" * 20000, 200), "U2": (b"y" * 15000, 200)}
-    g = ugf.download_release(urls, d, 10240, _fake_fetch(table))
-    assert g["geoip.dat"]["sha"] == ugf.sha256_bytes(b"x" * 20000)
+    b1, b2 = b"x" * 20000, b"y" * 15000
+    table = {"U1": (b1, 200), "U2": (b2, 200)}
+    shas = {"geoip.dat": ugf.sha256_bytes(b1), "geosite.dat": ugf.sha256_bytes(b2)}
+    g = ugf.download_release(urls, d, 10240, _fake_fetch(table), expected_shas=shas)
+    assert g["geoip.dat"]["sha"] == shas["geoip.dat"]
     assert g["geoip.dat"]["size"] == 20000
     assert os.path.exists(os.path.join(d, "geosite.dat"))
+
+def test_download_release_rejects_missing_expected_sha():
+    d = tempfile.mkdtemp()
+    b1 = b"x" * 20000
+    with pytest.raises(ugf.UpdateError, match="expected_shas"):
+        ugf.download_release({"geoip.dat": "U1"}, d, 10240, _fake_fetch({"U1": (b1, 200)}))
+    with pytest.raises(ugf.UpdateError, match="missing valid expected SHA256"):
+        ugf.download_release({"geoip.dat": "U1"}, d, 10240, _fake_fetch({"U1": (b1, 200)}), expected_shas={})
 
 def test_download_release_rejects_small():
     with pytest.raises(ugf.UpdateError):
         ugf.download_release({"geoip.dat": "U"}, tempfile.mkdtemp(), 10240,
-                             _fake_fetch({"U": (b"tiny", 200)}))
+                             _fake_fetch({"U": (b"tiny", 200)}),
+                             expected_shas={"geoip.dat": ugf.sha256_bytes(b"tiny")})
 
 def test_download_release_rejects_non200():
     with pytest.raises(ugf.UpdateError):
         ugf.download_release({"geoip.dat": "U"}, tempfile.mkdtemp(), 1,
-                             _fake_fetch({"U": (b"x" * 50000, 404)}))
+                             _fake_fetch({"U": (b"x" * 50000, 404)}),
+                             expected_shas={"geoip.dat": "a" * 64})
 
 
 def test_download_release_verifies_expected_sha():
@@ -60,6 +72,22 @@ def test_resolve_release_assets_pins_tag_and_shas():
     assert shas == {"geoip.dat": ip_sha, "geosite.dat": geo_sha}
 
 
+def test_resolve_release_assets_rejects_missing_sha():
+    import json
+    meta = {
+        "tag_name": "20261209-120000",
+        "assets": [
+            {"name": "geoip.dat", "browser_download_url": "https://ex/geoip.dat", "digest": "sha256:" + "a" * 64},
+            {"name": "geosite.dat", "browser_download_url": "https://ex/geosite.dat"},
+        ],
+    }
+    with pytest.raises(ugf.UpdateError, match="missing SHA256 digest"):
+        ugf.resolve_release_assets(
+            "https://api/latest",
+            _fake_fetch({"https://api/latest": (json.dumps(meta).encode(), 200)}),
+        )
+
+
 def test_resolve_release_assets_falls_back_to_sha256sums():
     import json
     ip_sha = "c" * 64
@@ -81,3 +109,19 @@ def test_resolve_release_assets_falls_back_to_sha256sums():
         }),
     )
     assert shas == {"geoip.dat": ip_sha, "geosite.dat": geo_sha}
+
+
+def test_resolve_release_assets_rejects_missing_sha():
+    import json
+    meta = {
+        "tag_name": "20261209-120000",
+        "assets": [
+            {"name": "geoip.dat", "browser_download_url": "https://ex/geoip.dat", "digest": "sha256:" + "a" * 64},
+            {"name": "geosite.dat", "browser_download_url": "https://ex/geosite.dat"},
+        ],
+    }
+    with pytest.raises(ugf.UpdateError, match="missing SHA256 digest"):
+        ugf.resolve_release_assets(
+            "https://api/latest",
+            _fake_fetch({"https://api/latest": (json.dumps(meta).encode(), 200)}),
+        )

@@ -33,7 +33,10 @@ var directDomains = []string{
 	"grabcad.com",
 	// RU IoT endpoints resolving to RU IPs but otherwise shadowed by broader mi.com/miui.com/lgthinq.com in DOMAINS:
 	"ru-ha.mqtt.io.mi.com", "ru.ha.api.io.mi.com", "ru-v3-global.market.miui.com",
+	"ru.hlth.io.mi.com", "ru.watch.iot.mi.com",
 	"common.iot.ruic.lgthinq.com",
+	// Happ support site (unblocked in RU, otherwise routed via ip.dat:IP -> FIN):
+	"www.happ.su",
 }
 
 // dlc.dat sections copied into DIRECT.

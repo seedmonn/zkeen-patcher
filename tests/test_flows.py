@@ -12,6 +12,8 @@ class FakeDeps:
         self.systemctl_restart_ok = None
         self.xkeen_rc = 0
         self.apply_rc = 0  # non-zero simulates sudo/mv failure without touching the box
+        self.restore_rc = 0  # non-zero simulates restore mv failure
+        self.xray_alive_seq = None  # optional list of bools popped per pgrep call
 
     def ssh_connect(self, spec): return "CLIENT"
 
@@ -30,14 +32,16 @@ class FakeDeps:
         if "systemctl restart x-ui" in cmd:
             rc = 0 if (self.systemctl_restart_ok if self.systemctl_restart_ok is not None else self.restart_ok) else 1
         elif cmd.startswith("sudo -S") or cmd.startswith("sudo -n sh -c") or cmd.startswith("sh -c"):
-            # rollback restore (also wrapped in sh -c / sudo -S so non-root can
-            # move root-owned targets): "[ -f <bak> ] && mv -f <bak> <tgt> || true"
-            # Apply also contains `[ -f <tgt> ]` for the bak refresh, so key off
-            # `.bak` as the mv source (and the trailing `|| true`).
-            if ".bak" in cmd and "|| true" in cmd:
-                m = re.search(r"mv -f ([^;\s]+) ([^;\s]+)", cmd)
+            # rollback restore: "set -e; [ -f <bak> ]; mv -f <bak> <tgt>"
+            is_restore = bool(re.search(r"mv -f \S+\.bak\b", cmd))
+            if is_restore:
+                if self.restore_rc != 0:
+                    return self.restore_rc, "", "mv: restore failed"
+                m = re.search(r"mv -f ([^;\s'\"]+) ([^;\s'\"]+)", cmd)
                 if m and m.group(1) in self.box:
                     self.box[m.group(2)] = self.box[m.group(1)]
+                else:
+                    return 1, "", "missing .bak"
             elif self.apply_rc != 0:
                 # Failed apply must not mutate the box (no bak refresh, no mv).
                 return self.apply_rc, "", "sudo: apply failed"
@@ -47,13 +51,14 @@ class FakeDeps:
                 if mcp and mcp.group(1) in self.box:
                     self.box[mcp.group(2)] = self.box[mcp.group(1)]
                 # parse "mv -f <tmp> <target>"
-                m = re.search(r"mv -f ([^;\s]+) ([^;\s]+)", cmd)
+                m = re.search(r"mv -f ([^;\s'\"]+) ([^;\s'\"]+)", cmd)
                 if m:
                     tmp, tgt = m.group(1), m.group(2)
                     self.box[tgt] = self.uploads.get(tmp, b"")
         elif "pgrep" in cmd:
-            out = "1234\n" if self.xray_alive else ""
-            rc = 0 if self.xray_alive else 1
+            alive = self.xray_alive_seq.pop(0) if self.xray_alive_seq else self.xray_alive
+            out = "1234\n" if alive else ""
+            rc = 0 if alive else 1
         elif "xkeen -restart" in cmd:
             rc = self.xkeen_rc
         return rc, out, ""
@@ -183,10 +188,10 @@ def test_apply_router_rollback_when_xray_down(tmp_path):
               "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
     for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
         (tmp_path / rel).write_bytes(b)
-    d = FakeDeps(); d.box = {"/opt/etc/xray/dat/ip.dat": b"OLD"}; d.xray_alive = False
+    d = FakeDeps(); d.box = {"/opt/etc/xray/dat/ip.dat": b"OLD", "/opt/etc/xray/dat/geo.dat": b"OLD_G"}; d.xray_alive_seq = [False, True]
     r = ugf.apply_router(t, golden, force=False, deps=d)
     assert r["ok"] is False
-    assert "rolled back" in r["msg"]
+    assert "rolled back (verified)" in r["msg"] and r.get("rollback_verified") is True
     assert d.box["/opt/etc/xray/dat/ip.dat"] == b"OLD"  # restored
 
 
@@ -201,9 +206,9 @@ def test_apply_xui_rollback_preserves_skipped_file(tmp_path):
         (tmp_path / rel).write_bytes(b)
     d = FakeDeps()
     d.box = {"/d/ip.dat": b"GOLD_IP", "/d/ip.dat.bak": b"ANCIENT_IP", "/d/geo.dat": b"OLD_GEO"}
-    d.xray_alive = False  # force rollback
+    d.xray_alive_seq = [False, True]  # force rollback, then verify xray recovers
     r = ugf.apply_xui(t, golden, force=False, deps=d)
-    assert r["ok"] is False and "rolled back" in r["msg"]
+    assert r["ok"] is False and "rolled back (verified)" in r["msg"]
     assert d.box["/d/ip.dat"] == b"GOLD_IP"  # skipped file untouched, NOT restored from stale .bak
 
 
@@ -216,12 +221,12 @@ def test_apply_xui_nonroot_rollback_uses_sudo(tmp_path):
               "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
     for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
         (tmp_path / rel).write_bytes(b)
-    d = FakeDeps(); d.xray_alive = False
+    d = FakeDeps(); d.xray_alive_seq = [False, True]
     r = ugf.apply_xui(t, golden, force=False, deps=d)
-    assert r["ok"] is False and "rolled back" in r["msg"]
+    assert r["ok"] is False and "rolled back (verified)" in r["msg"]
     assert d.box["/d/ip.dat"] == b"OLD_IP"
     assert d.box["/d/geo.dat"] == b"OLD_GEO"
-    restore_cmds = [(c, sd) for c, sd in d.exec_log if ".bak" in c and "|| true" in c]
+    restore_cmds = [(c, sd) for c, sd in d.exec_log if re.search(r"mv -f \S+\.bak\b", c)]
     assert restore_cmds, "expected restore commands"
     assert all(c.startswith("sudo -S") for c, _ in restore_cmds)
     assert all(sd == "PW" for _, sd in restore_cmds)
@@ -246,8 +251,8 @@ def test_apply_xui_exception_rolls_back_partial(tmp_path):
         sha = real_sha(client, path)
         if path == "/d/geo.dat":
             calls["n"] += 1
-            if calls["n"] >= 2:
-                return "0" * 64  # mismatch vs golden after mv
+            if calls["n"] == 2:
+                return "0" * 64  # mismatch vs golden after mv (call 3 is rollback verify)
         return sha
 
     d.remote_sha256 = flaky_sha
@@ -278,7 +283,7 @@ def test_apply_xui_failed_apply_does_not_restore_stale_bak(tmp_path):
     assert "rolled back" not in r["msg"]  # nothing was applied
     assert d.box["/d/ip.dat"] == b"GOOD_IP"  # NOT clobbered by ANCIENT_IP
     assert d.box["/d/geo.dat"] == b"GOOD_GEO"
-    assert not any(".bak" in c and "|| true" in c for c, _ in d.exec_log)  # no restore commands
+    assert not any(re.search(r"mv -f \S+\.bak\b", c) for c, _ in d.exec_log)  # no restore commands
 
 
 def test_apply_xui_rc0_unchanged_target_does_not_restore_stale_bak(tmp_path):
@@ -298,9 +303,9 @@ def test_apply_xui_rc0_unchanged_target_does_not_restore_stale_bak(tmp_path):
     def no_op_apply(client, cmd, stdin_data=None):
         d.exec_log.append((cmd, stdin_data))
         if cmd.startswith("sudo -S") or cmd.startswith("sh -c"):
-            if ".bak" in cmd and "|| true" in cmd:
+            if re.search(r"mv -f \S+\.bak\b", cmd):
                 # restore — should not be reached for this scenario
-                m = re.search(r"mv -f ([^;\s]+) ([^;\s]+)", cmd)
+                m = re.search(r"mv -f ([^;\s'\"]+) ([^;\s'\"]+)", cmd)
                 if m and m.group(1) in d.box:
                     d.box[m.group(2)] = d.box[m.group(1)]
                 return 0, "", ""
@@ -318,7 +323,7 @@ def test_apply_xui_rc0_unchanged_target_does_not_restore_stale_bak(tmp_path):
     assert "rolled back" not in r["msg"]
     assert d.box["/d/ip.dat"] == b"GOOD_IP"  # NOT clobbered by ANCIENT_IP
     assert d.box["/d/geo.dat"] == b"GOOD_GEO"
-    assert not any(".bak" in c and "|| true" in c for c, _ in d.exec_log)
+    assert not any(re.search(r"mv -f \S+\.bak\b", c) for c, _ in d.exec_log)
 
 
 def test_apply_xui_partial_then_failed_apply_rolls_back_only_written(tmp_path):
@@ -336,7 +341,7 @@ def test_apply_xui_partial_then_failed_apply_rolls_back_only_written(tmp_path):
     real_exec = d.ssh_exec
 
     def flaky_exec(client, cmd, stdin_data=None):
-        if (cmd.startswith("sudo -S") or cmd.startswith("sh -c")) and not (".bak" in cmd and "|| true" in cmd):
+        if (cmd.startswith("sudo -S") or cmd.startswith("sh -c")) and not re.search(r"mv -f \S+\.bak\b", cmd):
             apply_calls["n"] += 1
             if apply_calls["n"] >= 2:
                 d.apply_rc = 1
@@ -510,11 +515,11 @@ def test_apply_router_nonroot_custom_restart_and_rollback(tmp_path):
     # Rollback path: xray down after restart restores via sudo -S and re-runs custom restart_cmd
     d2 = FakeDeps()
     d2.box = {"/usr/local/share/xray/ip.dat": b"OLD_IP", "/usr/local/share/xray/geo.dat": b"OLD_GEO"}
-    d2.xray_alive = False
+    d2.xray_alive_seq = [False, True]
     r2 = ugf.apply_router(t, golden, force=False, deps=d2)
-    assert r2["ok"] is False and "rolled back" in r2["msg"]
+    assert r2["ok"] is False and "rolled back (verified)" in r2["msg"]
     assert d2.box["/usr/local/share/xray/ip.dat"] == b"OLD_IP"
-    restore_cmds = [(c, sd) for c, sd in d2.exec_log if ".bak" in c and "|| true" in c]
+    restore_cmds = [(c, sd) for c, sd in d2.exec_log if re.search(r"mv -f \S+\.bak\b", c)]
     assert restore_cmds and all(c.startswith("sudo -S") and sd == "PW" for c, sd in restore_cmds)
     assert sum(1 for cmd, _ in d2.exec_log if cmd == "sudo -n systemctl restart xray") == 2
 
@@ -559,3 +564,66 @@ def test_apply_xui_nonroot_nopasswd_uses_sudo_n(tmp_path):
     assert r["ok"], r["msg"]
     assert d.box["/d/ip.dat"] == b"NEW_IP"
     assert any(cmd.startswith("sudo -n sh -c") and sd is None for cmd, sd in d.exec_log)
+
+
+def test_apply_xui_nonzero_rc_fails_even_when_post_sha_matches(tmp_path):
+    # Regression: chmod/chown failure after mv leaves post_sha == gsha with rc!=0; must FAIL and roll back.
+    t = {"name": "SPB", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "seedmon"},
+         "geo_dir": "/d", "panel": {"base": "https://h:8443/p", "token": "t"}}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    real_exec = d.ssh_exec
+
+    def chown_fails(client, cmd, stdin_data=None):
+        rc, out, err = real_exec(client, cmd, stdin_data=stdin_data)
+        if cmd.startswith("sudo -n sh -c") and not re.search(r"mv -f \S+\.bak\b", cmd):
+            return 1, out, "chown: Operation not permitted"
+        return rc, out, err
+
+    d.ssh_exec = chown_fails
+    r = ugf.apply_xui(t, golden, force=False, deps=d)
+    assert r["ok"] is False
+    assert "chown: Operation not permitted" in r["msg"]
+    assert d.box["/d/ip.dat"] == b"OLD_IP"
+
+
+def test_apply_xui_persists_pending_reload_before_first_write(tmp_path):
+    t = {"name": "SPB", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "seedmon"},
+         "geo_dir": "/d", "panel": {"base": "https://h:8443/p", "token": "t"}}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    events = []
+    real_exec = d.ssh_exec
+
+    def trace_exec(client, cmd, stdin_data=None):
+        if "mv -f" in cmd:
+            events.append("write")
+        return real_exec(client, cmd, stdin_data=stdin_data)
+
+    d.ssh_exec = trace_exec
+    r = ugf.apply_xui(t, golden, force=False, deps=d, on_before_write=lambda: events.append("armed"))
+    assert r["ok"] is True
+    assert events[0] == "armed" and "write" in events[1:]
+
+
+def test_apply_xui_reports_rollback_failed_when_restore_or_xray_fails(tmp_path):
+    t = {"name": "MSK", "kind": "xui", "ssh": {"host": "h", "port": 22, "user": "root"},
+         "geo_dir": "/d", "panel": {"base": "https://h:8443/p", "token": "t"}}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    d.xray_alive = False
+    d.restore_rc = 1
+    r = ugf.apply_xui(t, golden, force=False, deps=d)
+    assert r["ok"] is False
+    assert "ROLLBACK FAILED" in r["msg"]
+    assert r.get("rollback_verified") is False
+    assert r.get("needs_reload") is True

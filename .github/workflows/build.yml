@@ -58,6 +58,7 @@ jobs:
             output/geosite.dat \
             output/geoip.dat \
             output/SHA256SUMS \
+            --target "$GITHUB_SHA" \
             --title "$TAG" \
             --draft \
             --generate-notes

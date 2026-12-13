@@ -46,16 +46,27 @@ def test_validate_target_xui_non_root_allows_nopasswd():
     # Non-root xui user may omit sudo_password when using NOPASSWD sudo (sudo -n)
     ugf.validate_target({"name": "SPB", "kind": "xui",
                          "ssh": {"host": "h", "port": 22, "user": "seedmon"},
-                         "geo_dir": "/d", "panel": {"base": "b", "token": "t"}})
+                         "geo_dir": "/d", "panel": {"base": "https://h:8443/p", "token": "t"}})
     # root xui without sudo_password still validates
     ugf.validate_target({"name": "MSK", "kind": "xui",
                          "ssh": {"host": "h", "port": 22, "user": "root"},
-                         "geo_dir": "/d", "panel": {"base": "b", "token": "t"}})
+                         "geo_dir": "/d", "panel": {"base": "https://h:8443/p", "token": "t"}})
     # non-root xui WITH sudo_password still validates
     ugf.validate_target({"name": "SPB", "kind": "xui",
                          "ssh": {"host": "h", "port": 22, "user": "seedmon"},
                          "geo_dir": "/d", "sudo_password": "PW",
-                         "panel": {"base": "b", "token": "t"}})
+                         "panel": {"base": "https://h:8443/p", "token": "t"}})
+
+
+def test_validate_target_xui_enforces_https_and_tls_verify():
+    with pytest.raises(ugf.UpdateError, match="https://"):
+        ugf.validate_target({"name": "SPB", "kind": "xui",
+                             "ssh": {"host": "h", "port": 22, "user": "seedmon"},
+                             "geo_dir": "/d", "panel": {"base": "http://h:8443/p", "token": "t"}})
+    with pytest.raises(ugf.UpdateError, match="verify=false"):
+        ugf.validate_target({"name": "SPB", "kind": "xui",
+                             "ssh": {"host": "h", "port": 22, "user": "seedmon"},
+                             "geo_dir": "/d", "panel": {"base": "https://h:8443/p", "token": "t", "verify": False}})
 
 def test_sha256_bytes_and_file():
     data = b"hello world"
@@ -108,6 +119,7 @@ def test_build_restore_command_root_has_no_sudo():
     cmd, stdin = ugf.build_restore_command("/d", "ip.dat", "root")
     assert "sudo" not in cmd and stdin is None
     assert "ip.dat.bak" in cmd and "mv -f" in cmd
+    assert "set -e" in cmd and "|| true" not in cmd
 
 def test_build_restore_command_seedmon_uses_sudo_S():
     # apply chowns targets to root:root; non-root rollback must elevate or it
