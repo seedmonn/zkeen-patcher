@@ -34,6 +34,8 @@ var directDomains = []string{
 	// RU IoT endpoints resolving to RU IPs but otherwise shadowed by broader mi.com/miui.com/lgthinq.com in DOMAINS:
 	"ru-ha.mqtt.io.mi.com", "ru.ha.api.io.mi.com", "ru-v3-global.market.miui.com",
 	"ru.hlth.io.mi.com", "ru.watch.iot.mi.com",
+	"sdkconfig.rus.xiaomi.com", "sdkconfig.ad.rus.xiaomi.com",
+	"mcc.russia.inf.miui.com", "tracking.rus.miui.com",
 	"common.iot.ruic.lgthinq.com",
 	// Happ support site (unblocked in RU, otherwise routed via ip.dat:IP -> FIN):
 	"www.happ.su",
