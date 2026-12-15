@@ -63,10 +63,18 @@ def test_validate_target_xui_enforces_https_and_tls_verify():
         ugf.validate_target({"name": "SPB", "kind": "xui",
                              "ssh": {"host": "h", "port": 22, "user": "seedmon"},
                              "geo_dir": "/d", "panel": {"base": "http://h:8443/p", "token": "t"}})
-    with pytest.raises(ugf.UpdateError, match="verify=false"):
-        ugf.validate_target({"name": "SPB", "kind": "xui",
-                             "ssh": {"host": "h", "port": 22, "user": "seedmon"},
-                             "geo_dir": "/d", "panel": {"base": "https://h:8443/p", "token": "t", "verify": False}})
+    for bad in (False, 0, 1, None, "", "   "):
+        with pytest.raises(ugf.UpdateError, match="verify"):
+            ugf.validate_target({"name": "SPB", "kind": "xui",
+                                 "ssh": {"host": "h", "port": 22, "user": "seedmon"},
+                                 "geo_dir": "/d", "panel": {"base": "https://h:8443/p", "token": "t", "verify": bad}})
+    # Boolean True and explicit CA bundle path are allowed
+    ugf.validate_target({"name": "SPB", "kind": "xui",
+                         "ssh": {"host": "h", "port": 22, "user": "seedmon"},
+                         "geo_dir": "/d", "panel": {"base": "https://h:8443/p", "token": "t", "verify": True}})
+    ugf.validate_target({"name": "SPB", "kind": "xui",
+                         "ssh": {"host": "h", "port": 22, "user": "seedmon"},
+                         "geo_dir": "/d", "panel": {"base": "https://h:8443/p", "token": "t", "verify": "/etc/ssl/ca.pem"}})
 
 def test_sha256_bytes_and_file():
     data = b"hello world"

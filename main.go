@@ -36,6 +36,7 @@ var directDomains = []string{
 	"ru.hlth.io.mi.com", "ru.watch.iot.mi.com",
 	"sdkconfig.rus.xiaomi.com", "sdkconfig.ad.rus.xiaomi.com",
 	"mcc.russia.inf.miui.com", "tracking.rus.miui.com",
+	"rus-api-bak.ot.miui.com", "cdn.esap.ru",
 	"common.iot.ruic.lgthinq.com",
 	// Happ support site (unblocked in RU, otherwise routed via ip.dat:IP -> FIN):
 	"www.happ.su",
@@ -215,15 +216,20 @@ func main() {
 	geositeMatched := buildGeositeMatched(zkeenip, dlc)
 	writeGeoSite(geositeMatched, *outputDir+"/geosite-matched.dat")
 
+	// ── Step 2b: Validate individual source contributions BEFORE merging ──
+	sections := injectSections
+	if *ehentaiName != "" {
+		sections = strings.Split(strings.ToUpper(*ehentaiName), ",")
+	}
+	fmt.Println("\n=== Step 2b: Validate per-source inputs ===")
+	check(validateBuildInputs(zkeenPatched, geositeMatched, dlc, sections, directDlcSections), "validate build inputs")
+	fmt.Println("  All upstream source contributions and required DLC sections verified ✓")
+
 	// ── Step 3: merge ──
 	fmt.Println("\n=== Step 3: merge zkeen-patched + geosite-matched ===")
 	merged := mergeGeoSites(zkeenPatched, geositeMatched)
 
 	// ── Step 4: inject extra sections + domains ──
-	sections := injectSections
-	if *ehentaiName != "" {
-		sections = strings.Split(strings.ToUpper(*ehentaiName), ",")
-	}
 	fmt.Println("\n=== Step 4: inject extra sections + domains ===")
 	merged = injectExtra(merged, dlc, sections, extraDomains)
 
@@ -715,6 +721,55 @@ func suffixOverlapCount(a, b []*router.Domain) (int, int) {
 		}
 	}
 	return exact, suffix
+}
+
+// validateBuildInputs enforces per-source minimum contributions and required DLC sections
+// BEFORE merging, so an empty zkeen.dat or missing DLC section cannot hide behind another source.
+func validateBuildInputs(zkeenPatched, geositeMatched, dlc *router.GeoSiteList, reqInject, reqDirectDlc []string) error {
+	countSections := func(list *router.GeoSiteList) map[string]int {
+		out := map[string]int{}
+		if list == nil {
+			return out
+		}
+		for _, e := range list.Entry {
+			out[strings.ToUpper(strings.TrimSpace(e.CountryCode))] = len(e.Domain)
+		}
+		return out
+	}
+
+	zk := countSections(zkeenPatched)
+	if zk[sectionDomains] < 100 {
+		return fmt.Errorf("zkeen-patched section %s too small (%d < 100)", sectionDomains, zk[sectionDomains])
+	}
+	if zk[sectionYouTube] < 1 {
+		return fmt.Errorf("zkeen-patched section %s is empty", sectionYouTube)
+	}
+
+	gm := countSections(geositeMatched)
+	if gm[sectionDomains] < 100 {
+		return fmt.Errorf("geosite-matched section %s too small (%d < 100)", sectionDomains, gm[sectionDomains])
+	}
+
+	dlcCounts := countSections(dlc)
+	for _, raw := range reqInject {
+		name := strings.ToUpper(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+		if dlcCounts[name] < 1 {
+			return fmt.Errorf("dlc.dat missing or empty required inject section %s", name)
+		}
+	}
+	for _, raw := range reqDirectDlc {
+		name := strings.ToUpper(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+		if dlcCounts[name] < 1 {
+			return fmt.Errorf("dlc.dat missing or empty required DIRECT section %s", name)
+		}
+	}
+	return nil
 }
 
 // validateBuildOutputs enforces fail-closed minimums for all required sections so an

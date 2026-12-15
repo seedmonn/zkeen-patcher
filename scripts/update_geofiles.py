@@ -43,6 +43,19 @@ def _need(t, *keys):
         if k not in t:
             raise UpdateError(f"target {t.get('name','?')} missing {k}")
 
+def validate_panel_verify(verify, target_name="?"):
+    """Require panel.verify to be boolean True or a non-empty CA bundle path string.
+
+    Rejects False, numeric 0/1, None, empty/whitespace strings, or any other type
+    that requests/urllib3 could coerce into CERT_NONE.
+    """
+    if verify is True:
+        return True
+    if isinstance(verify, str) and verify.strip():
+        return verify.strip()
+    raise UpdateError(f"target {target_name} panel.verify must be boolean true or CA bundle path (verify=false/invalid is forbidden)")
+
+
 def validate_target(t: dict) -> None:
     _need(t, "name", "kind", "ssh")
     ssh = t["ssh"]
@@ -63,8 +76,7 @@ def validate_target(t: dict) -> None:
         base_url = str(t["panel"]["base"]).strip()
         if not base_url.startswith("https://"):
             raise UpdateError(f"target {t['name']} panel.base must use https://")
-        if t["panel"].get("verify", True) is False:
-            raise UpdateError(f"target {t['name']} panel.verify=false is forbidden")
+        validate_panel_verify(t["panel"].get("verify", True), t["name"])
     elif t["kind"] == "router":
         _need(t, "geo_dir")
     elif t["kind"] == "docker-updater":
@@ -212,6 +224,7 @@ def _http_fetch(url):
     return (r.content, r.status_code)
 
 def restart_xray(base, token, post, timeout=5, verify=True):
+    verify = validate_panel_verify(verify, target_name=base)
     headers = {"Authorization": f"Bearer {token}"}
     for url in restart_urls(base):
         try:
@@ -387,10 +400,13 @@ def load_pending_reloads(path):
     if not path or not os.path.exists(path):
         return set()
     try:
-        data = json.load(open(path, "r"))
-        return set(data.get("pending", []))
-    except Exception:
-        return set()
+        with open(path, "r") as f:
+            data = json.load(f)
+    except Exception as exc:
+        raise UpdateError(f"failed to read pending-reload state {path}: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("pending"), list) or not all(isinstance(x, str) for x in data["pending"]):
+        raise UpdateError(f"corrupt pending-reload state {path}: expected object with string list 'pending'")
+    return set(data["pending"])
 
 
 def save_pending_reloads(path, pending):
@@ -423,8 +439,32 @@ def probe_target(t, deps):
         c.close()
 
 def _post_check_xray(deps, client):
-    rc, out, _ = deps.ssh_exec(client, "pgrep -f '[x]ray'")
-    return out.strip() != ""
+    # Match exact Xray process comm names only (never pgrep -f, which falsely matches
+    # log readers like `xzcat xray-debug.log.xz`).
+    rc, out, _ = deps.ssh_exec(client, "pgrep -x xray || pgrep -x xray-linux-amd6 || pgrep -x xray-linux-arm6")
+    return rc == 0 and out.strip() != ""
+
+
+def _ensure_owner_mode(client, deps, target_path, user="root", sudo_pw=None, expected="0:0 644"):
+    """Verify owner:group and mode even when SHA already matches; repair if drifted."""
+    rc, out, err = deps.ssh_exec(client, f"stat -c '%u:%g %a' {shlex.quote(target_path)} 2>/dev/null")
+    meta = out.strip()
+    if rc == 0 and (meta == "" or meta == expected):
+        return
+    if rc != 0:
+        detail = err.strip()[:120] if err and err.strip() else f"rc={rc}"
+        raise UpdateError(f"stat {target_path} failed ({detail})")
+    inner = f"set -e; chown root:root {shlex.quote(target_path)}; chmod 0644 {shlex.quote(target_path)}"
+    if not needs_sudo(user):
+        fix_cmd, fix_stdin = f"sh -c {shlex.quote(inner)}", None
+    elif sudo_pw:
+        fix_cmd, fix_stdin = f"sudo -S -p '' sh -c {shlex.quote(inner)}", sudo_pw
+    else:
+        fix_cmd, fix_stdin = f"sudo -n sh -c {shlex.quote(inner)}", None
+    frc, _, ferr = deps.ssh_exec(client, fix_cmd, stdin_data=fix_stdin)
+    if frc != 0:
+        detail = ferr.strip()[:120] if ferr and ferr.strip() else f"rc={frc}"
+        raise UpdateError(f"repair owner/mode on {target_path} failed ({detail})")
 
 def _restore(client, deps, geo_dir, remote_name, user="root", sudo_pw=None, expected_sha=None):
     cmd, stdin = build_restore_command(geo_dir, remote_name, user, has_sudo_pw=bool(sudo_pw))
@@ -440,6 +480,8 @@ def _restore(client, deps, geo_dir, remote_name, user="root", sudo_pw=None, expe
 
 
 def _rollback_applied(client, deps, geo_dir, applied, pre_shas, user="root", sudo_pw=None):
+    if not applied:
+        return False, "no files written this run to roll back"
     errors = []
     for remote in applied:
         try:
@@ -493,6 +535,7 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_b
             gsha = golden[rel]["sha"]
             pre_sha = deps.remote_sha256(client, tgt)
             if should_skip_file(pre_sha, gsha, force):
+                _ensure_owner_mode(client, deps, tgt, user=user, sudo_pw=sudo_pw)
                 continue
             pre_shas[remote] = pre_sha
             tmp = f"/tmp/.zkeen.{remote}.{os.getpid()}"
@@ -548,7 +591,7 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_b
             rb_restart_ok = (rrc == 0)
         deps.sleep(3)
         rb_alive = _post_check_xray(deps, client) if rb_restart_ok else False
-        if rb_files_ok and rb_restart_ok and rb_alive:
+        if rb_files_ok and bool(applied) and rb_restart_ok and rb_alive:
             return {"ok": False, "msg": f"{name}: xray down after update; rolled back (verified)", "sha": applied, "rollback_verified": True}
         reasons = []
         if not rb_files_ok:
@@ -582,6 +625,7 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False, o
     name, geo_dir = t["name"], t["geo_dir"]
     user = t["ssh"].get("user", "root")
     sudo_pw = t.get("sudo_password")
+    sync_cmd = t.get("sync_cmd")
     restart_cmd = t.get("restart_cmd", "xkeen -restart")
     applied = {}
     pre_shas = {}
@@ -589,11 +633,49 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False, o
     client = None
     try:
         client = deps.ssh_connect(t["ssh"])
+        if sync_cmd:
+            # Delegate staged xray run -test, atomic pair swap, and rollback to the single
+            # local writer on the router (e.g. systemd xray-geo-sync.service).
+            all_match = True
+            for remote, rel in FILE_MAP:
+                tgt = f"{geo_dir}/{remote}"
+                gsha = golden[rel]["sha"]
+                pre_sha = deps.remote_sha256(client, tgt)
+                if should_skip_file(pre_sha, gsha, force):
+                    _ensure_owner_mode(client, deps, tgt, user=user, sudo_pw=sudo_pw)
+                else:
+                    all_match = False
+            if all_match and not force_reload:
+                return {"ok": True, "msg": f"{name}: up to date (sha match)", "sha": {}}
+            if no_restart:
+                return {"ok": True, "msg": f"{name}: skipped (--no-restart; sync_cmd manages reload)", "sha": {}}
+            rc, _, err = deps.ssh_exec(client, sync_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
+            if rc != 0:
+                detail = f": {err.strip()[:200]}" if err and err.strip() else ""
+                return {"ok": False, "msg": f"{name}: {sync_cmd} failed (rc={rc}){detail}", "sha": {}, "needs_reload": True}
+            verified = {}
+            for remote, rel in FILE_MAP:
+                tgt = f"{geo_dir}/{remote}"
+                gsha = golden[rel]["sha"]
+                post_sha = deps.remote_sha256(client, tgt)
+                if post_sha != gsha:
+                    return {
+                        "ok": False,
+                        "msg": f"{name}: post-sync {remote} SHA mismatch ({(post_sha or 'none')[:12]} != {gsha[:12]})",
+                        "sha": verified,
+                        "needs_reload": True,
+                    }
+                _ensure_owner_mode(client, deps, tgt, user=user, sudo_pw=sudo_pw)
+                verified[remote] = gsha
+            if not _post_check_xray(deps, client):
+                return {"ok": False, "msg": f"{name}: xray down after {sync_cmd}", "sha": verified, "needs_reload": True}
+            return {"ok": True, "msg": f"{name}: synced via local validator + router xray verified", "sha": verified}
         for remote, rel in FILE_MAP:
             tgt = f"{geo_dir}/{remote}"
             gsha = golden[rel]["sha"]
             pre_sha = deps.remote_sha256(client, tgt)
             if should_skip_file(pre_sha, gsha, force):
+                _ensure_owner_mode(client, deps, tgt, user=user, sudo_pw=sudo_pw)
                 continue
             pre_shas[remote] = pre_sha
             tmp = f"/tmp/.zkeen.{remote}.{os.getpid()}"
@@ -625,7 +707,7 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False, o
         rrc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
         deps.sleep(3)
         rb_alive = _post_check_xray(deps, client) if rrc == 0 else False
-        if rb_files_ok and rrc == 0 and rb_alive:
+        if rb_files_ok and bool(applied) and rrc == 0 and rb_alive:
             return {"ok": False, "msg": f"{name}: xray down after update; rolled back (verified)", "sha": applied, "rollback_verified": True}
         reasons = []
         if not rb_files_ok:
@@ -683,7 +765,8 @@ def render_plan(targets, golden):
     lines = [f"golden: geoip.dat={golden['geoip.dat']['sha'][:12]}… geosite.dat={golden['geosite.dat']['sha'][:12]}…"]
     for t in targets:
         lines.append(f"  - {t['name']} ({t['kind']}): restart=" + {
-            "xui": "restartXrayService", "router": t.get("restart_cmd", "xkeen -restart"),
+            "xui": "restartXrayService",
+            "router": t.get("sync_cmd") or t.get("restart_cmd", "xkeen -restart"),
             "docker-updater": f"docker restart {t.get('container')}"}.get(t["kind"], "?"))
     return "\n".join(lines)
 
@@ -723,7 +806,11 @@ def main(argv=None):
         print("config errors:\n" + "\n".join(errors))
         return 1
 
-    pending_reloads = load_pending_reloads(args.state_file)
+    try:
+        pending_reloads = load_pending_reloads(args.state_file)
+    except UpdateError as e:
+        print(f"state error: {e}")
+        return 1
     import tempfile
     with tempfile.TemporaryDirectory(prefix="zkeen-geo-") as tmp:
         try:

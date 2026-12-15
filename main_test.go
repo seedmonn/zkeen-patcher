@@ -416,6 +416,68 @@ func TestValidateBuildOutputs_FailClosed(t *testing.T) {
 	}
 }
 
+func TestValidateBuildInputs_FailClosed(t *testing.T) {
+	makeDomains := func(n int) []*router.Domain {
+		out := make([]*router.Domain, n)
+		for i := range out {
+			out[i] = &router.Domain{Type: router.Domain_RootDomain, Value: "d" + string(rune('a'+(i%26))) + ".example"}
+		}
+		return out
+	}
+	validZkeen := &router.GeoSiteList{Entry: []*router.GeoSite{
+		{CountryCode: sectionDomains, Domain: makeDomains(150)},
+		{CountryCode: sectionYouTube, Domain: makeDomains(5)},
+	}}
+	validMatched := &router.GeoSiteList{Entry: []*router.GeoSite{
+		{CountryCode: sectionDomains, Domain: makeDomains(200)},
+		{CountryCode: sectionYouTube, Domain: makeDomains(20)},
+	}}
+	validDlc := &router.GeoSiteList{Entry: []*router.GeoSite{
+		{CountryCode: "TIKTOK", Domain: makeDomains(3)},
+		{CountryCode: "YANDEX", Domain: makeDomains(3)},
+	}}
+
+	if err := validateBuildInputs(validZkeen, validMatched, validDlc, []string{"TIKTOK"}, []string{"YANDEX"}); err != nil {
+		t.Fatalf("expected valid inputs to pass, got: %v", err)
+	}
+	// Empty zkeen.dat alongside a large geosite-matched must fail closed
+	emptyZkeen := &router.GeoSiteList{Entry: []*router.GeoSite{
+		{CountryCode: sectionDomains, Domain: nil},
+	}}
+	if err := validateBuildInputs(emptyZkeen, validMatched, validDlc, []string{"TIKTOK"}, []string{"YANDEX"}); err == nil {
+		t.Fatalf("expected error when zkeen-patched is empty despite large geosite-matched")
+	}
+	// Empty geosite-matched must fail closed
+	emptyMatched := &router.GeoSiteList{Entry: []*router.GeoSite{
+		{CountryCode: sectionDomains, Domain: nil},
+	}}
+	if err := validateBuildInputs(validZkeen, emptyMatched, validDlc, []string{"TIKTOK"}, []string{"YANDEX"}); err == nil {
+		t.Fatalf("expected error when geosite-matched is empty")
+	}
+	// Missing required DLC inject section must fail closed
+	if err := validateBuildInputs(validZkeen, validMatched, validDlc, []string{"TIKTOK", "MISSING-INJECT"}, []string{"YANDEX"}); err == nil {
+		t.Fatalf("expected error when required DLC inject section is missing")
+	}
+	// Missing required DLC DIRECT section must fail closed
+	if err := validateBuildInputs(validZkeen, validMatched, validDlc, []string{"TIKTOK"}, []string{"YANDEX", "MISSING-DIRECT"}); err == nil {
+		t.Fatalf("expected error when required DLC DIRECT section is missing")
+	}
+}
+
+func TestDirectDomains_IncludesXiaomiAndEsap(t *testing.T) {
+	want := map[string]bool{"rus-api-bak.ot.miui.com": false, "cdn.esap.ru": false}
+	for _, d := range directDomains {
+		if _, ok := want[d]; ok {
+			want[d] = true
+		}
+	}
+	for d, found := range want {
+		if !found {
+			t.Fatalf("directDomains missing %q", d)
+		}
+	}
+}
+
 func TestSuffixOverlapCount_DetectsSubsumedSubdomains(t *testing.T) {
 	domains := []*router.Domain{
 		{Type: router.Domain_RootDomain, Value: "googleapis.com"},

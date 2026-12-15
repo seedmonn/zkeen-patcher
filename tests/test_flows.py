@@ -14,6 +14,9 @@ class FakeDeps:
         self.apply_rc = 0  # non-zero simulates sudo/mv failure without touching the box
         self.restore_rc = 0  # non-zero simulates restore mv failure
         self.xray_alive_seq = None  # optional list of bools popped per pgrep call
+        self.file_meta = {}  # optional path -> "uid:gid mode" (defaults to "0:0 644")
+        self.sync_rc = 0
+        self.sync_writes = None  # optional dict path -> bytes written by sync_cmd
 
     def ssh_connect(self, spec): return "CLIENT"
 
@@ -29,7 +32,19 @@ class FakeDeps:
         self.exec_log.append((cmd, stdin_data))
         # simulate apply: tmp path written via upload; mv moves it into box path
         rc, out = 0, ""
-        if "systemctl restart x-ui" in cmd:
+        if cmd.startswith("stat -c"):
+            m = re.search(r"stat -c '[^']+' (\S+)", cmd)
+            path = m.group(1).strip("'\"") if m else ""
+            out = self.file_meta.get(path, "0:0 644") + "\n"
+        elif "chown root:root" in cmd and "chmod 0644" in cmd and "mv -f" not in cmd:
+            m = re.search(r"chmod 0644 ([^;\s'\"]+)", cmd)
+            if m:
+                self.file_meta[m.group(1)] = "0:0 644"
+        elif "xray-geo-sync" in cmd:
+            rc = self.sync_rc
+            if rc == 0 and self.sync_writes:
+                self.box.update(self.sync_writes)
+        elif "systemctl restart x-ui" in cmd:
             rc = 0 if (self.systemctl_restart_ok if self.systemctl_restart_ok is not None else self.restart_ok) else 1
         elif cmd.startswith("sudo -S") or cmd.startswith("sudo -n sh -c") or cmd.startswith("sh -c"):
             # rollback restore: "set -e; [ -f <bak> ]; mv -f <bak> <tgt>"
@@ -77,7 +92,7 @@ def test_apply_xui_skips_when_already_golden():
     d = FakeDeps()
     r = ugf.apply_xui(t, golden, force=False, deps=d)
     assert r["ok"] and "up to date" in r["msg"]
-    assert d.exec_log == []  # nothing applied
+    assert all(c.startswith("stat -c") for c, _ in d.exec_log)  # only attr check, no write/restart
 
 
 def test_apply_xui_writes_and_restarts(tmp_path):
@@ -627,3 +642,75 @@ def test_apply_xui_reports_rollback_failed_when_restore_or_xray_fails(tmp_path):
     assert "ROLLBACK FAILED" in r["msg"]
     assert r.get("rollback_verified") is False
     assert r.get("needs_reload") is True
+
+
+def test_empty_applied_retry_never_claims_rollback_verified():
+    # Regression: force_reload=True when SHA already matches (applied == {}) and xray fails
+    # must NOT report rollback_verified=True or drop pending reload.
+    t = {"name": "MSK", "kind": "xui", "ssh": {"host": "h", "port": 22, "user": "root"},
+         "geo_dir": "/d", "panel": {"base": "https://h:8443/p", "token": "t"}}
+    golden = {"geoip.dat": {"path": "/g/geoip.dat", "sha": ugf.sha256_bytes(b"OLD_IP")},
+              "geosite.dat": {"path": "/g/geosite.dat", "sha": ugf.sha256_bytes(b"OLD_GEO")}}
+    d = FakeDeps()
+    d.xray_alive_seq = [False, True]
+    r = ugf.apply_xui(t, golden, force=False, deps=d, force_reload=True)
+    assert r["ok"] is False
+    assert r.get("rollback_verified") is False
+    assert r.get("needs_reload") is True
+    assert "no files written this run to roll back" in r["msg"]
+
+
+def test_post_check_xray_uses_exact_comm_not_pgrep_f():
+    d = FakeDeps()
+    assert ugf._post_check_xray(d, "CLIENT") is True
+    cmd = d.exec_log[-1][0]
+    assert "pgrep -x" in cmd and "pgrep -f" not in cmd
+
+
+def test_load_pending_reloads_raises_on_corrupt_file(tmp_path):
+    import pytest
+    bad = tmp_path / "pending.json"
+    bad.write_text("")  # empty/corrupt file must not silently become set()
+    with pytest.raises(ugf.UpdateError):
+        ugf.load_pending_reloads(str(bad))
+    assert bad.read_text() == ""  # original file preserved untouched
+
+
+def test_equal_sha_repairs_drifted_owner_mode():
+    t = {"name": "SPB", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "seedmon"},
+         "geo_dir": "/d", "panel": {"base": "https://h:8443/p", "token": "t"}}
+    golden = {"geoip.dat": {"path": "/g/geoip.dat", "sha": ugf.sha256_bytes(b"OLD_IP")},
+              "geosite.dat": {"path": "/g/geosite.dat", "sha": ugf.sha256_bytes(b"OLD_GEO")}}
+    d = FakeDeps()
+    d.file_meta["/d/ip.dat"] = "1000:1000 600"
+    r = ugf.apply_xui(t, golden, force=False, deps=d)
+    assert r["ok"] is True
+    assert d.file_meta["/d/ip.dat"] == "0:0 644"
+    assert any("chown root:root" in c and "chmod 0644" in c for c, _ in d.exec_log)
+
+
+def test_apply_router_sync_cmd_delegates_and_verifies():
+    t = {
+        "name": "ROUTER",
+        "kind": "router",
+        "ssh": {"host": "192.168.1.1", "port": 22, "user": "ginseng"},
+        "geo_dir": "/usr/local/share/xray",
+        "sync_cmd": "sudo -n systemctl start xray-geo-sync.service",
+    }
+    golden = {
+        "geoip.dat": {"path": "/g/geoip.dat", "sha": ugf.sha256_bytes(b"NEW_IP")},
+        "geosite.dat": {"path": "/g/geosite.dat", "sha": ugf.sha256_bytes(b"NEW_GEO")},
+    }
+    d = FakeDeps()
+    d.box = {"/usr/local/share/xray/ip.dat": b"OLD_IP", "/usr/local/share/xray/geo.dat": b"OLD_GEO"}
+    d.sync_writes = {"/usr/local/share/xray/ip.dat": b"NEW_IP", "/usr/local/share/xray/geo.dat": b"NEW_GEO"}
+    r = ugf.apply_router(t, golden, force=False, deps=d)
+    assert r["ok"] is True, r["msg"]
+    assert any(c == "sudo -n systemctl start xray-geo-sync.service" for c, _ in d.exec_log)
+    assert not any("mv -f" in c for c, _ in d.exec_log)  # no direct remote mv from pusher
+    # Failure case: sync_cmd fails -> ok=False, needs_reload=True
+    d2 = FakeDeps()
+    d2.box = {"/usr/local/share/xray/ip.dat": b"OLD_IP", "/usr/local/share/xray/geo.dat": b"OLD_GEO"}
+    d2.sync_rc = 1
+    r2 = ugf.apply_router(t, golden, force=False, deps=d2)
+    assert r2["ok"] is False and r2.get("needs_reload") is True
