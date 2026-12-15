@@ -531,7 +531,19 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_b
         if not ok:
             return {"ok": False, "msg": f"{name}: restart API failed; files written but xray NOT restarted", "sha": applied, "needs_reload": True}
         deps.sleep(5)
-        if _post_check_xray(deps, client):
+        # Post-check is advisory after a successful restart. SSH timeout/jump drop
+        # during pgrep must soft-fail (keep new geo + needs_reload) — letting it
+        # hit the mid-apply except path would roll back a good write.
+        try:
+            xray_up = _post_check_xray(deps, client)
+        except Exception as e:
+            return {
+                "ok": False,
+                "msg": f"{name}: xray post-check failed ({e}); files written, health unknown",
+                "sha": applied,
+                "needs_reload": True,
+            }
+        if xray_up:
             what = f"updated {','.join(applied)}" if applied else "pending reload completed"
             return {"ok": True, "msg": f"{name}: {what} + {restarted_via}", "sha": applied}
         # rollback — only files written this run; verify restored SHAs + xray health
@@ -544,10 +556,16 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_b
             restart_cmd = "systemctl restart x-ui"
             if needs_sudo(user):
                 restart_cmd = (f"sudo -S -p '' {restart_cmd}" if sudo_pw else f"sudo -n {restart_cmd}")
-            rrc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
-            rb_restart_ok = (rrc == 0)
+            try:
+                rrc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
+                rb_restart_ok = (rrc == 0)
+            except Exception:
+                rb_restart_ok = False
         deps.sleep(3)
-        rb_alive = _post_check_xray(deps, client) if rb_restart_ok else False
+        try:
+            rb_alive = _post_check_xray(deps, client) if rb_restart_ok else False
+        except Exception:
+            rb_alive = False
         if rb_files_ok and rb_restart_ok and rb_alive:
             return {"ok": False, "msg": f"{name}: xray down after update; rolled back (verified)", "sha": applied, "rollback_verified": True}
         reasons = []
@@ -617,14 +635,31 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False, o
         if rc != 0:
             return {"ok": False, "msg": f"{name}: {restart_cmd} failed (rc={rc}); files written but core NOT restarted", "sha": applied, "needs_reload": True}
         deps.sleep(5)
-        if _post_check_xray(deps, client):
+        # Same contract as apply_xui: post-check SSH faults must not roll back
+        # a successful write+restart via the mid-apply except handler.
+        try:
+            xray_up = _post_check_xray(deps, client)
+        except Exception as e:
+            return {
+                "ok": False,
+                "msg": f"{name}: xray post-check failed ({e}); files written, health unknown",
+                "sha": applied,
+                "needs_reload": True,
+            }
+        if xray_up:
             what = "updated" if applied else "pending reload completed"
             return {"ok": True, "msg": f"{name}: {what} + router xray restarted", "sha": applied}
         # rollback — only files written this run; verify restored SHAs + xray health
         rb_files_ok, rb_err = _rollback_applied(client, deps, geo_dir, applied, pre_shas, user=user, sudo_pw=sudo_pw)
-        rrc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
+        try:
+            rrc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
+        except Exception:
+            rrc = 1
         deps.sleep(3)
-        rb_alive = _post_check_xray(deps, client) if rrc == 0 else False
+        try:
+            rb_alive = _post_check_xray(deps, client) if rrc == 0 else False
+        except Exception:
+            rb_alive = False
         if rb_files_ok and rrc == 0 and rb_alive:
             return {"ok": False, "msg": f"{name}: xray down after update; rolled back (verified)", "sha": applied, "rollback_verified": True}
         reasons = []
