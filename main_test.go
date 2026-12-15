@@ -331,7 +331,7 @@ func TestAddDirectSection_EmptyCreatesEmptySection(t *testing.T) {
 	}
 }
 
-func TestPatchZkeenip_ExportsRUSection(t *testing.T) {
+func TestPatchZkeenip_DropsRUSection(t *testing.T) {
 	zkeenip := &router.GeoIPList{Entry: []*router.GeoIP{
 		{CountryCode: "YOUTUBE", Cidr: []*router.CIDR{
 			{Ip: []byte{172, 217, 16, 142}, Prefix: 32},
@@ -341,7 +341,6 @@ func TestPatchZkeenip_ExportsRUSection(t *testing.T) {
 		}},
 		{CountryCode: "RU", Cidr: []*router.CIDR{
 			{Ip: []byte{77, 88, 55, 0}, Prefix: 24},
-			{Ip: []byte{77, 88, 55, 0}, Prefix: 24}, // duplicate must collapse
 		}},
 		{CountryCode: "CN", Cidr: []*router.CIDR{
 			{Ip: []byte{0, 0, 0, 0}, Prefix: 32},
@@ -351,11 +350,14 @@ func TestPatchZkeenip_ExportsRUSection(t *testing.T) {
 	var out *router.GeoIPList
 	captureStdout(t, func() { out = patchZkeenip(zkeenip) })
 
-	if len(out.Entry) != 3 || out.Entry[0].CountryCode != sectionIP || out.Entry[1].CountryCode != sectionYouTube || out.Entry[2].CountryCode != sectionRU {
-		t.Fatalf("sections = %+v, want [IP YOUTUBE RU]", out.Entry)
+	if len(out.Entry) != 2 || out.Entry[0].CountryCode != sectionIP || out.Entry[1].CountryCode != sectionYouTube {
+		t.Fatalf("sections = %+v, want [IP YOUTUBE]", out.Entry)
 	}
-	if len(out.Entry[0].Cidr) != 1 || len(out.Entry[1].Cidr) != 1 || len(out.Entry[2].Cidr) != 1 {
-		t.Fatalf("counts IP=%d YT=%d RU=%d, want 1/1/1", len(out.Entry[0].Cidr), len(out.Entry[1].Cidr), len(out.Entry[2].Cidr))
+	if len(out.Entry[0].Cidr) != 1 || len(out.Entry[1].Cidr) != 1 {
+		t.Fatalf("counts IP=%d YT=%d, want 1/1 (RU must be dropped, not merged into IP)", len(out.Entry[0].Cidr), len(out.Entry[1].Cidr))
+	}
+	if string(out.Entry[0].Cidr[0].Ip) != string([]byte{1, 1, 1, 0}) {
+		t.Fatalf("unexpected IP entry: %v", out.Entry[0].Cidr[0].Ip)
 	}
 }
 
@@ -382,7 +384,6 @@ func TestValidateBuildOutputs_FailClosed(t *testing.T) {
 	validIP := &router.GeoIPList{Entry: []*router.GeoIP{
 		{CountryCode: sectionIP, Cidr: makeCIDRs(150)},
 		{CountryCode: sectionYouTube, Cidr: makeCIDRs(4)},
-		{CountryCode: sectionRU, Cidr: makeCIDRs(120)},
 	}}
 	if err := validateBuildOutputs(validSite, validIP, 30); err != nil {
 		t.Fatalf("expected valid build to pass, got: %v", err)
@@ -391,18 +392,18 @@ func TestValidateBuildOutputs_FailClosed(t *testing.T) {
 	onlyHardcodedIP := &router.GeoIPList{Entry: []*router.GeoIP{
 		{CountryCode: sectionIP, Cidr: makeCIDRs(30)},
 		{CountryCode: sectionYouTube, Cidr: makeCIDRs(4)},
-		{CountryCode: sectionRU, Cidr: makeCIDRs(120)},
 	}}
 	if err := validateBuildOutputs(validSite, onlyHardcodedIP, 30); err == nil {
 		t.Fatalf("expected error when IP only contains hardcoded extras")
 	}
-	// Missing RU section must fail closed
-	missingRU := &router.GeoIPList{Entry: []*router.GeoIP{
+	// Unexpected RU section must fail closed
+	withRU := &router.GeoIPList{Entry: []*router.GeoIP{
 		{CountryCode: sectionIP, Cidr: makeCIDRs(150)},
 		{CountryCode: sectionYouTube, Cidr: makeCIDRs(4)},
+		{CountryCode: "RU", Cidr: makeCIDRs(120)},
 	}}
-	if err := validateBuildOutputs(validSite, missingRU, 30); err == nil {
-		t.Fatalf("expected error when RU section is missing")
+	if err := validateBuildOutputs(validSite, withRU, 30); err == nil {
+		t.Fatalf("expected error when dropped RU section is present")
 	}
 	// Empty YOUTUBE geosite must fail closed
 	emptyYT := &router.GeoSiteList{Entry: []*router.GeoSite{

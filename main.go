@@ -87,7 +87,6 @@ const (
 	sectionDomains = "DOMAINS"
 	sectionYouTube = "YOUTUBE"
 	sectionIP      = "IP"
-	sectionRU      = "RU"
 	sectionDirect  = "DIRECT"
 )
 
@@ -549,21 +548,9 @@ func patchZkeenip(zkeenip *router.GeoIPList) *router.GeoIPList {
 
 	ip := &router.GeoIP{CountryCode: sectionIP}
 	yt := &router.GeoIP{CountryCode: sectionYouTube}
-	ru := &router.GeoIP{CountryCode: sectionRU}
 	var v4, v6 int
 	for _, e := range zkeenip.Entry {
 		code := strings.ToUpper(e.CountryCode)
-		if code == sectionRU {
-			for _, c := range e.Cidr {
-				if len(c.Ip) != 4 {
-					v6++
-					continue
-				}
-				v4++
-				ru.Cidr = append(ru.Cidr, c)
-			}
-			continue
-		}
 		if dropSections[code] {
 			fmt.Printf("    Drop: %s (%d CIDRs)\n", e.CountryCode, len(e.Cidr))
 			continue
@@ -598,16 +585,10 @@ func patchZkeenip(zkeenip *router.GeoIPList) *router.GeoIPList {
 
 	ip.Cidr = dedupCIDRs(ip.Cidr)
 	yt.Cidr = dedupCIDRs(yt.Cidr)
-	ru.Cidr = dedupCIDRs(ru.Cidr)
-
-	entries := []*router.GeoIP{ip, yt}
-	if len(ru.Cidr) > 0 {
-		entries = append(entries, ru)
-	}
 
 	fmt.Printf("  IPv4 kept: %d, IPv6 dropped: %d\n", v4, v6)
-	fmt.Printf("  IP: %d, YOUTUBE: %d, RU: %d\n", len(ip.Cidr), len(yt.Cidr), len(ru.Cidr))
-	return &router.GeoIPList{Entry: entries}
+	fmt.Printf("  IP: %d, YOUTUBE: %d\n", len(ip.Cidr), len(yt.Cidr))
+	return &router.GeoIPList{Entry: []*router.GeoIP{ip, yt}}
 }
 
 // ── Dedup helpers ──
@@ -773,8 +754,8 @@ func validateBuildOutputs(geosite *router.GeoSiteList, geoip *router.GeoIPList, 
 	if ipCounts[sectionYouTube] < 1 {
 		return fmt.Errorf("geoip section %s is empty", sectionYouTube)
 	}
-	if ipCounts[sectionRU] < 100 {
-		return fmt.Errorf("geoip section %s missing or too small (%d < 100)", sectionRU, ipCounts[sectionRU])
+	if ipCounts["RU"] > 0 {
+		return fmt.Errorf("geoip section RU must be dropped (got %d CIDRs)", ipCounts["RU"])
 	}
 	return nil
 }
