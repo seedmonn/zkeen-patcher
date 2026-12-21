@@ -705,8 +705,10 @@ def test_apply_router_sync_cmd_delegates_and_verifies():
     d = FakeDeps()
     d.box = {"/usr/local/share/xray/ip.dat": b"OLD_IP", "/usr/local/share/xray/geo.dat": b"OLD_GEO"}
     d.sync_writes = {"/usr/local/share/xray/ip.dat": b"NEW_IP", "/usr/local/share/xray/geo.dat": b"NEW_GEO"}
-    r = ugf.apply_router(t, golden, force=False, deps=d)
+    armed = []
+    r = ugf.apply_router(t, golden, force=False, deps=d, on_before_write=lambda: armed.append("armed"))
     assert r["ok"] is True, r["msg"]
+    assert armed == ["armed"]  # pending-reload armed before sync mutates
     assert any(c == "sudo -n systemctl start xray-geo-sync.service" for c, _ in d.exec_log)
     assert not any("mv -f" in c for c, _ in d.exec_log)  # no direct remote mv from pusher
     # Failure case: sync_cmd fails -> ok=False, needs_reload=True
@@ -715,6 +717,53 @@ def test_apply_router_sync_cmd_delegates_and_verifies():
     d2.sync_rc = 1
     r2 = ugf.apply_router(t, golden, force=False, deps=d2)
     assert r2["ok"] is False and r2.get("needs_reload") is True
+
+
+def test_apply_router_sync_cmd_post_check_exception_keeps_pending_reload():
+    # Regression: sync_cmd writes golden pair then pgrep SSH timeout must soft-fail
+    # with needs_reload=True. Without that, the next run SHA-matches and skips forever
+    # while xray can remain down (applied[] stays empty on the sync path).
+    t = {
+        "name": "ROUTER",
+        "kind": "router",
+        "ssh": {"host": "192.168.1.1", "port": 22, "user": "ginseng"},
+        "geo_dir": "/usr/local/share/xray",
+        "sync_cmd": "sudo -n systemctl start xray-geo-sync.service",
+    }
+    golden = {
+        "geoip.dat": {"path": "/g/geoip.dat", "sha": ugf.sha256_bytes(b"NEW_IP")},
+        "geosite.dat": {"path": "/g/geosite.dat", "sha": ugf.sha256_bytes(b"NEW_GEO")},
+    }
+    d = FakeDeps()
+    d.box = {"/usr/local/share/xray/ip.dat": b"OLD_IP", "/usr/local/share/xray/geo.dat": b"OLD_GEO"}
+    d.sync_writes = {"/usr/local/share/xray/ip.dat": b"NEW_IP", "/usr/local/share/xray/geo.dat": b"NEW_GEO"}
+    armed = []
+    real_exec = d.ssh_exec
+
+    def flaky_exec(client, cmd, stdin_data=None):
+        if "pgrep" in cmd:
+            raise ugf.UpdateError("ssh_exec timed out after 60s: pgrep")
+        return real_exec(client, cmd, stdin_data=stdin_data)
+
+    d.ssh_exec = flaky_exec
+    r = ugf.apply_router(t, golden, force=False, deps=d, on_before_write=lambda: armed.append("armed"))
+    assert r["ok"] is False
+    assert "post-check failed" in r["msg"]
+    assert "health unknown" in r["msg"]
+    assert r.get("needs_reload") is True
+    assert armed == ["armed"]
+    assert d.box["/usr/local/share/xray/ip.dat"] == b"NEW_IP"
+    assert d.box["/usr/local/share/xray/geo.dat"] == b"NEW_GEO"
+
+    # force_reload (as main does when pending) must re-run sync even though SHA matches
+    d3 = FakeDeps()
+    d3.box = {"/usr/local/share/xray/ip.dat": b"NEW_IP", "/usr/local/share/xray/geo.dat": b"NEW_GEO"}
+    d3.xray_alive = False
+    r3 = ugf.apply_router(t, golden, force=False, deps=d3, force_reload=True)
+    assert r3["ok"] is False
+    assert r3.get("needs_reload") is True
+    assert any("xray-geo-sync" in c for c, _ in d3.exec_log)
+    assert "xray down after" in r3["msg"]
 
 
 def test_ensure_owner_mode_rejects_empty_stat_and_rechecks_after_repair():

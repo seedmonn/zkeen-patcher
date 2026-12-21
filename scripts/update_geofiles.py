@@ -661,6 +661,13 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False, o
                 return {"ok": True, "msg": f"{name}: up to date (sha match)", "sha": {}}
             if no_restart:
                 return {"ok": True, "msg": f"{name}: skipped (--no-restart; sync_cmd manages reload)", "sha": {}}
+            # Arm pending-reload before sync mutates disk. sync_cmd does not
+            # fill applied[], so a post-sync SSH flake must not return
+            # needs_reload=False or the next run will SHA-match and skip forever.
+            if not reload_armed:
+                if on_before_write is not None:
+                    on_before_write()
+                reload_armed = True
             rc, _, err = deps.ssh_exec(client, sync_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
             if rc != 0:
                 detail = f": {err.strip()[:200]}" if err and err.strip() else ""
@@ -677,9 +684,29 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False, o
                         "sha": verified,
                         "needs_reload": True,
                     }
-                _ensure_owner_mode(client, deps, tgt, user=user, sudo_pw=sudo_pw)
+                try:
+                    _ensure_owner_mode(client, deps, tgt, user=user, sudo_pw=sudo_pw)
+                except Exception as e:
+                    return {
+                        "ok": False,
+                        "msg": f"{name}: post-sync owner/mode check failed ({e}); sync completed",
+                        "sha": verified,
+                        "needs_reload": True,
+                    }
                 verified[remote] = gsha
-            if not _post_check_xray(deps, client):
+            # Post-check is advisory after a successful sync. SSH timeout/jump
+            # drop during pgrep must soft-fail with needs_reload — the mid-apply
+            # except path has applied={} and would otherwise drop the retry.
+            try:
+                xray_up = _post_check_xray(deps, client)
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "msg": f"{name}: xray post-check failed ({e}); sync completed, health unknown",
+                    "sha": verified,
+                    "needs_reload": True,
+                }
+            if not xray_up:
                 return {"ok": False, "msg": f"{name}: xray down after {sync_cmd}", "sha": verified, "needs_reload": True}
             return {"ok": True, "msg": f"{name}: synced via local validator + router xray verified", "sha": verified}
         for remote, rel in FILE_MAP:
@@ -740,7 +767,8 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False, o
         if client is not None and applied:
             rb_ok, rb_err = _rollback_applied(client, deps, geo_dir, applied, pre_shas, user=user, sudo_pw=sudo_pw)
             suffix = "; rolled back (verified)" if rb_ok else f"; ROLLBACK FAILED ({rb_err})"
-        return {"ok": False, "msg": f"{name}: ERROR {e}{suffix}", "sha": {}, "needs_reload": bool(applied)}
+        # reload_armed covers sync_cmd (no applied[]) and pre-write arming.
+        return {"ok": False, "msg": f"{name}: ERROR {e}{suffix}", "sha": {}, "needs_reload": bool(applied) or reload_armed}
     finally:
         if client is not None:
             try: client.close()
