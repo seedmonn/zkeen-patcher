@@ -1,4 +1,5 @@
 import re
+import pytest
 import update_geofiles as ugf
 
 
@@ -714,3 +715,37 @@ def test_apply_router_sync_cmd_delegates_and_verifies():
     d2.sync_rc = 1
     r2 = ugf.apply_router(t, golden, force=False, deps=d2)
     assert r2["ok"] is False and r2.get("needs_reload") is True
+
+
+def test_ensure_owner_mode_rejects_empty_stat_and_rechecks_after_repair():
+    d = FakeDeps()
+    d.file_meta["/d/ip.dat"] = ""
+    with pytest.raises(ugf.UpdateError, match="empty stat output"):
+        ugf._ensure_owner_mode("CLIENT", d, "/d/ip.dat", user="seedmon")
+
+    # Drift repair succeeds and re-verifies stat
+    d2 = FakeDeps()
+    d2.file_meta["/d/ip.dat"] = "1000:1000 600"
+    ugf._ensure_owner_mode("CLIENT", d2, "/d/ip.dat", user="seedmon")
+    assert d2.file_meta["/d/ip.dat"] == "0:0 644"
+    stat_calls = [c for c, _ in d2.exec_log if c.startswith("stat -c")]
+    assert len(stat_calls) == 2
+
+
+def test_rollback_rejects_missing_prior_digest(tmp_path):
+    t = {"name": "MSK", "kind": "xui", "ssh": {"host": "h", "port": 22, "user": "root"},
+         "geo_dir": "/d", "panel": {"base": "https://h:8443/p", "token": "t"}}
+    golden = {}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        p = tmp_path / rel
+        p.write_bytes(b)
+        golden[rel] = {"path": str(p), "sha": ugf.sha256_bytes(b)}
+    d = FakeDeps()
+    # Missing pre-existing files (pre_sha=None) must never yield rollback_verified=True
+    d.box = {"/d/ip.dat.bak": b"STALE", "/d/geo.dat.bak": b"STALE"}
+    d.xray_alive_seq = [False, True]
+    r = ugf.apply_xui(t, golden, force=False, deps=d)
+    assert r["ok"] is False
+    assert r.get("rollback_verified") is False
+    assert r.get("needs_reload") is True
+    assert "missing prior SHA256" in r["msg"]

@@ -2,6 +2,7 @@
 """Update geoip/geosite .dat on all targets and reload xray/xkeen/geo-updater."""
 from __future__ import annotations
 import json, os, shlex, hashlib, argparse
+from urllib.parse import urlsplit
 
 RELEASE_API_URL = "https://api.github.com/repos/seedmonn/zkeen-patcher/releases/latest"
 RELEASE_URLS = {
@@ -74,8 +75,13 @@ def validate_target(t: dict) -> None:
             if k not in t["panel"]:
                 raise UpdateError(f"target {t['name']} panel missing {k}")
         base_url = str(t["panel"]["base"]).strip()
-        if not base_url.startswith("https://"):
-            raise UpdateError(f"target {t['name']} panel.base must use https://")
+        parsed = urlsplit(base_url)
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise UpdateError(f"target {t['name']} panel.base has invalid port: {exc}") from exc
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise UpdateError(f"target {t['name']} panel.base must use https:// with a valid host")
         validate_panel_verify(t["panel"].get("verify", True), t["name"])
     elif t["kind"] == "router":
         _need(t, "geo_dir")
@@ -449,10 +455,10 @@ def _ensure_owner_mode(client, deps, target_path, user="root", sudo_pw=None, exp
     """Verify owner:group and mode even when SHA already matches; repair if drifted."""
     rc, out, err = deps.ssh_exec(client, f"stat -c '%u:%g %a' {shlex.quote(target_path)} 2>/dev/null")
     meta = out.strip()
-    if rc == 0 and (meta == "" or meta == expected):
+    if rc == 0 and meta == expected:
         return
-    if rc != 0:
-        detail = err.strip()[:120] if err and err.strip() else f"rc={rc}"
+    if rc != 0 or not meta:
+        detail = err.strip()[:120] if err and err.strip() else (f"rc={rc}" if rc != 0 else "empty stat output")
         raise UpdateError(f"stat {target_path} failed ({detail})")
     inner = f"set -e; chown root:root {shlex.quote(target_path)}; chmod 0644 {shlex.quote(target_path)}"
     if not needs_sudo(user):
@@ -465,6 +471,11 @@ def _ensure_owner_mode(client, deps, target_path, user="root", sudo_pw=None, exp
     if frc != 0:
         detail = ferr.strip()[:120] if ferr and ferr.strip() else f"rc={frc}"
         raise UpdateError(f"repair owner/mode on {target_path} failed ({detail})")
+    vrc, vout, verr = deps.ssh_exec(client, f"stat -c '%u:%g %a' {shlex.quote(target_path)} 2>/dev/null")
+    vmeta = vout.strip()
+    if vrc != 0 or vmeta != expected:
+        detail = verr.strip()[:120] if verr and verr.strip() else (vmeta or f"rc={vrc}")
+        raise UpdateError(f"verify owner/mode on {target_path} failed ({detail})")
 
 def _restore(client, deps, geo_dir, remote_name, user="root", sudo_pw=None, expected_sha=None):
     cmd, stdin = build_restore_command(geo_dir, remote_name, user, has_sudo_pw=bool(sudo_pw))
@@ -472,10 +483,11 @@ def _restore(client, deps, geo_dir, remote_name, user="root", sudo_pw=None, expe
     if rc != 0:
         detail = err.strip()[:120] if err and err.strip() else f"rc={rc}"
         return False, f"{remote_name}: restore failed ({detail})"
-    if expected_sha is not None:
-        got_sha = deps.remote_sha256(client, f"{geo_dir}/{remote_name}")
-        if got_sha != expected_sha:
-            return False, f"{remote_name}: restored SHA mismatch ({(got_sha or 'none')[:12]} != {expected_sha[:12]})"
+    if not expected_sha:
+        return False, f"{remote_name}: missing prior SHA256; cannot verify rollback"
+    got_sha = deps.remote_sha256(client, f"{geo_dir}/{remote_name}")
+    if got_sha != expected_sha:
+        return False, f"{remote_name}: restored SHA mismatch ({(got_sha or 'none')[:12]} != {expected_sha[:12]})"
     return True, ""
 
 

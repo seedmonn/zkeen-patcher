@@ -146,3 +146,13 @@ def test_filter_targets():
     assert [t["name"] for t in ugf.filter_targets(ts, None)] == ["MSK", "SPB"]
     assert [t["name"] for t in ugf.filter_targets(ts, "MSK")] == ["MSK"]
     assert [t["name"] for t in ugf.filter_targets(ts, "msk,SPB")] == ["MSK", "SPB"]
+
+
+def test_validate_target_rejects_empty_host_or_bad_port():
+    for bad in ("https://", "https:///panel", "https://:8443/p", "https://h:99999/p", "http://h:8443/p"):
+        with pytest.raises(ugf.UpdateError):
+            ugf.validate_target({
+                "name": "BAD", "kind": "xui",
+                "ssh": {"host": "h", "port": 22, "user": "seedmon"},
+                "geo_dir": "/d", "panel": {"base": bad, "token": "t"},
+            })
