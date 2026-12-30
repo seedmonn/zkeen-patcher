@@ -1,6 +1,8 @@
 package main
 
 import (
+	"strings"
+	"fmt"
 	"bytes"
 	"io"
 	"os"
@@ -465,7 +467,14 @@ func TestValidateBuildInputs_FailClosed(t *testing.T) {
 }
 
 func TestDirectDomains_IncludesXiaomiAndEsap(t *testing.T) {
-	want := map[string]bool{"rus-api-bak.ot.miui.com": false, "cdn.esap.ru": false}
+	want := map[string]bool{
+		"rus-api-bak.ot.miui.com":           false,
+		"cdn.esap.ru":                       false,
+		"ru-idm.api.io.mi.com":              false,
+		"ru.resolver.msg.global.xiaomi.net": false,
+		"ocsp2.apple.com":                   false,
+		"mesu.apple.com":                    false,
+	}
 	for _, d := range directDomains {
 		if _, ok := want[d]; ok {
 			want[d] = true
@@ -474,6 +483,90 @@ func TestDirectDomains_IncludesXiaomiAndEsap(t *testing.T) {
 	for d, found := range want {
 		if !found {
 			t.Fatalf("directDomains missing %q", d)
+		}
+	}
+}
+
+func TestValidateRawZkeen_RejectsEachEmptySectionBeforeMerge(t *testing.T) {
+	makeDomains := func(n int) []*router.Domain {
+		out := make([]*router.Domain, n)
+		for i := range out {
+			out[i] = &router.Domain{Type: router.Domain_RootDomain, Value: fmt.Sprintf("d%d.example", i)}
+		}
+		return out
+	}
+	build := func(domN, otherN, polN, ytN int) *router.GeoSiteList {
+		return &router.GeoSiteList{Entry: []*router.GeoSite{
+			{CountryCode: "DOMAINS", Domain: makeDomains(domN)},
+			{CountryCode: "OTHER", Domain: makeDomains(otherN)},
+			{CountryCode: "POLITIC", Domain: makeDomains(polN)},
+			{CountryCode: "YOUTUBE", Domain: makeDomains(ytN)},
+		}}
+	}
+	if err := validateRawZkeen(build(200, 300, 80, 5)); err != nil {
+		t.Fatalf("expected valid raw zkeen to pass, got: %v", err)
+	}
+	for _, tc := range []struct {
+		name                   string
+		domN, otherN, polN, yt int
+	}{
+		{"empty_DOMAINS", 0, 500, 100, 5},
+		{"empty_OTHER", 500, 0, 100, 5},
+		{"empty_POLITIC", 500, 500, 0, 5},
+		{"empty_YOUTUBE", 500, 500, 100, 0},
+	} {
+		if err := validateRawZkeen(build(tc.domN, tc.otherN, tc.polN, tc.yt)); err == nil {
+			t.Fatalf("case %s: expected error before merge, got nil", tc.name)
+		}
+	}
+}
+
+func TestPatchZkeen_ReplacesPlainSignalSubstring(t *testing.T) {
+	raw := &router.GeoSiteList{Entry: []*router.GeoSite{
+		{CountryCode: "DOMAINS", Domain: []*router.Domain{
+			{Type: router.Domain_Plain, Value: "signal"},
+			{Type: router.Domain_RootDomain, Value: "example.org"},
+		}},
+		{CountryCode: "YOUTUBE", Domain: []*router.Domain{
+			{Type: router.Domain_RootDomain, Value: "youtube.com"},
+		}},
+	}}
+	patched := patchZkeen(raw)
+	var doms []*router.Domain
+	for _, e := range patched.Entry {
+		if e.CountryCode == sectionDomains {
+			doms = e.Domain
+		}
+	}
+	matchesHost := func(host string) bool {
+		host = strings.ToLower(host)
+		for _, d := range doms {
+			v := strings.ToLower(d.Value)
+			switch d.Type {
+			case router.Domain_Plain:
+				if strings.Contains(host, v) {
+					return true
+				}
+			case router.Domain_RootDomain:
+				if host == v || strings.HasSuffix(host, "."+v) {
+					return true
+				}
+			case router.Domain_Full:
+				if host == v {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, want := range []string{"signal.org", "chat.signal.org", "signal.me", "whispersystems.org"} {
+		if !matchesHost(want) {
+			t.Fatalf("expected Signal host %q to remain matched", want)
+		}
+	}
+	for _, nonSignal := range []string{"signaling.bitrix24.tech", "api.onesignal.com", "signalrgb.com"} {
+		if matchesHost(nonSignal) {
+			t.Fatalf("non-Signal host %q must NOT match after replacing plain:signal", nonSignal)
 		}
 	}
 }

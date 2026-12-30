@@ -436,7 +436,7 @@ def test_apply_xui_ssh_drop_after_write_still_rolls_back(tmp_path):
 
 def test_apply_mirror_restart_and_verify():
     sha = ugf.sha256_bytes(b"FRESH")
-    t = {"name": "LAN-MIRROR", "kind": "docker-updater", "ssh": {"host": "m", "port": 20202, "user": "ginseng"},
+    t = {"name": "LAN-MIRROR", "kind": "docker-updater", "ssh": {"host": "m", "port": 20202, "user": "testuser"},
          "container": "geo-updater", "mirror": "http://m:33133"}
     golden = {"geoip.dat": {"path": "/g/geoip.dat", "sha": sha}, "geosite.dat": {"path": "/g/geosite.dat", "sha": sha}}
     class MD(FakeDeps):
@@ -450,7 +450,7 @@ def test_apply_mirror_restart_and_verify():
 
 def test_apply_mirror_honors_mirror_timeout():
     # Regression: mirror_timeout from config must reach wait_mirror.
-    t = {"name": "LAN-MIRROR", "kind": "docker-updater", "ssh": {"host": "m", "port": 20202, "user": "ginseng"},
+    t = {"name": "LAN-MIRROR", "kind": "docker-updater", "ssh": {"host": "m", "port": 20202, "user": "testuser"},
          "container": "geo-updater", "mirror": "http://m:33133"}
     golden = {"geoip.dat": {"path": "/g/geoip.dat", "sha": "a"}, "geosite.dat": {"path": "/g/geosite.dat", "sha": "b"}}
     seen = {}
@@ -465,7 +465,7 @@ def test_apply_mirror_honors_mirror_timeout():
 
 def test_apply_mirror_skips_when_already_golden():
     sha = ugf.sha256_bytes(b"FRESH")
-    t = {"name": "LAN-MIRROR", "kind": "docker-updater", "ssh": {"host": "m", "port": 20202, "user": "ginseng"},
+    t = {"name": "LAN-MIRROR", "kind": "docker-updater", "ssh": {"host": "m", "port": 20202, "user": "testuser"},
          "container": "geo-updater", "mirror": "http://m:33133"}
     golden = {"geoip.dat": {"path": "/g/geoip.dat", "sha": sha}, "geosite.dat": {"path": "/g/geosite.dat", "sha": sha}}
     class MD(FakeDeps):
@@ -507,7 +507,7 @@ def test_apply_router_nonroot_custom_restart_and_rollback(tmp_path):
     t = {
         "name": "VM-ROUTER",
         "kind": "router",
-        "ssh": {"host": "192.168.1.1", "port": 22, "user": "router"},
+        "ssh": {"host": "192.0.2.1", "port": 22, "user": "router"},
         "geo_dir": "/usr/local/share/xray",
         "sudo_password": "PW",
         "restart_cmd": "sudo -n systemctl restart xray",
@@ -694,7 +694,7 @@ def test_apply_router_sync_cmd_delegates_and_verifies():
     t = {
         "name": "ROUTER",
         "kind": "router",
-        "ssh": {"host": "192.168.1.1", "port": 22, "user": "ginseng"},
+        "ssh": {"host": "192.0.2.1", "port": 22, "user": "testuser"},
         "geo_dir": "/usr/local/share/xray",
         "sync_cmd": "sudo -n systemctl start xray-geo-sync.service",
     }
@@ -749,3 +749,73 @@ def test_rollback_rejects_missing_prior_digest(tmp_path):
     assert r.get("rollback_verified") is False
     assert r.get("needs_reload") is True
     assert "missing prior SHA256" in r["msg"]
+
+
+def test_post_install_checks_owner_mode_and_fails_on_bad_stat(tmp_path):
+    t = {"name": "SPB", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "root"}, "geo_dir": "/d", "panel": {"base": "https://p.example", "token": "t"}}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    r = ugf.apply_xui(t, golden, force=False, deps=d)
+    assert r["ok"] is True
+    stat_cmds = [c for c, _ in d.exec_log if c.startswith("stat -c")]
+    assert len(stat_cmds) == 2, stat_cmds
+
+
+def test_partial_rollback_rechecks_skipped_companion(tmp_path):
+    t = {"name": "SPB", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "root"}, "geo_dir": "/d", "panel": {"base": "https://p.example", "token": "t"}}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"OLD_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"OLD_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    d.xray_alive_seq = [False, True]
+    reads = {"/d/ip.dat": 0}
+    orig_rsha = d.remote_sha256
+    def counting_rsha(client, path):
+        if path == "/d/ip.dat":
+            reads[path] += 1
+        return orig_rsha(client, path)
+    d.remote_sha256 = counting_rsha
+    r = ugf.apply_xui(t, golden, force=False, deps=d)
+    assert r["ok"] is False and r.get("rollback_verified") is True
+    assert reads["/d/ip.dat"] >= 2, reads
+
+
+def test_no_restart_arms_pending_for_next_run(tmp_path):
+    t = {"name": "SPB", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "root"}, "geo_dir": "/d", "panel": {"base": "https://p.example", "token": "t"}}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    armed = []
+    r = ugf.apply_xui(t, golden, force=False, deps=d, no_restart=True, on_before_write=lambda: armed.append(True))
+    assert r["ok"] is True and armed == [True] and r.get("needs_reload") is True
+
+
+def test_remote_sha256_rejects_nonzero_rc_and_garbage():
+    from unittest.mock import patch
+    with patch.object(ugf, "ssh_exec", return_value=(1, "unavailable", "")):
+        assert ugf.remote_sha256(object(), "/d/ip.dat") is None
+    with patch.object(ugf, "ssh_exec", return_value=(0, "not-a-sha", "")):
+        assert ugf.remote_sha256(object(), "/d/ip.dat") is None
+    good = "a" * 64
+    with patch.object(ugf, "ssh_exec", return_value=(0, f"{good}  /d/ip.dat\n", "")):
+        assert ugf.remote_sha256(object(), "/d/ip.dat") == good
+
+
+def test_save_pending_reloads_fsyncs_file_and_dir(tmp_path):
+    from unittest.mock import patch
+    sf = tmp_path / "pending.json"
+    fsync_calls = []
+    orig_fsync = ugf.os.fsync
+    def spy_fsync(fd):
+        fsync_calls.append(fd)
+        return orig_fsync(fd)
+    with patch.object(ugf.os, "fsync", side_effect=spy_fsync):
+        ugf.save_pending_reloads(str(sf), {"FIN", "EST"})
+    assert len(fsync_calls) >= 2, fsync_calls
+    assert ugf.load_pending_reloads(str(sf)) == {"EST", "FIN"}

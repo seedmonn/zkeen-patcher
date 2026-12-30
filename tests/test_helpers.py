@@ -149,10 +149,17 @@ def test_filter_targets():
 
 
 def test_validate_target_rejects_empty_host_or_bad_port():
-    for bad in ("https://", "https:///panel", "https://:8443/p", "https://h:99999/p", "http://h:8443/p"):
+    for bad in ("https://", "https:///panel", "https://:8443/p", "https://h:0/p", "https://h:/p", "https://h:99999/p", "http://h:8443/p"):
         with pytest.raises(ugf.UpdateError):
             ugf.validate_target({
                 "name": "BAD", "kind": "xui",
                 "ssh": {"host": "h", "port": 22, "user": "seedmon"},
                 "geo_dir": "/d", "panel": {"base": bad, "token": "t"},
             })
+
+
+def test_parse_restart_response_strict_bool():
+    assert ugf.parse_restart_response('{"success": true}') is True
+    assert ugf.parse_restart_response('{"success": "false"}') is False
+    assert ugf.parse_restart_response('{"success": "true"}') is False
+    assert ugf.parse_restart_response('{"success": 1}') is False

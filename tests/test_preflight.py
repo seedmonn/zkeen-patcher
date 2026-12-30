@@ -72,15 +72,27 @@ def test_resolve_release_assets_pins_tag_and_shas():
     assert shas == {"geoip.dat": ip_sha, "geosite.dat": geo_sha}
 
 
-def test_resolve_release_assets_rejects_missing_sha():
+@pytest.mark.parametrize("assets", [
+    [
+        {"name": "geoip.dat", "browser_download_url": "https://ex/geoip.dat", "digest": "sha256:" + "a" * 64},
+        {"name": "geosite.dat", "browser_download_url": "https://ex/geosite.dat"},
+    ],
+    [
+        {"name": "geoip.dat", "browser_download_url": "https://ex/geoip.dat"},
+        {"name": "geosite.dat", "browser_download_url": "https://ex/geosite.dat", "digest": "sha256:" + "b" * 64},
+    ],
+    [
+        {"name": "geoip.dat", "browser_download_url": "https://ex/geoip.dat"},
+        {"name": "geosite.dat", "browser_download_url": "https://ex/geosite.dat"},
+    ],
+    [
+        {"name": "geoip.dat", "browser_download_url": "https://ex/geoip.dat", "digest": "sha256:short"},
+        {"name": "geosite.dat", "browser_download_url": "https://ex/geosite.dat", "digest": "sha256:" + "b" * 64},
+    ],
+])
+def test_resolve_release_assets_rejects_missing_or_invalid_sha(assets):
     import json
-    meta = {
-        "tag_name": "20261209-120000",
-        "assets": [
-            {"name": "geoip.dat", "browser_download_url": "https://ex/geoip.dat", "digest": "sha256:" + "a" * 64},
-            {"name": "geosite.dat", "browser_download_url": "https://ex/geosite.dat"},
-        ],
-    }
+    meta = {"tag_name": "20261209-120000", "assets": assets}
     with pytest.raises(ugf.UpdateError, match="missing SHA256 digest"):
         ugf.resolve_release_assets(
             "https://api/latest",
@@ -109,19 +121,3 @@ def test_resolve_release_assets_falls_back_to_sha256sums():
         }),
     )
     assert shas == {"geoip.dat": ip_sha, "geosite.dat": geo_sha}
-
-
-def test_resolve_release_assets_rejects_missing_sha():
-    import json
-    meta = {
-        "tag_name": "20261209-120000",
-        "assets": [
-            {"name": "geoip.dat", "browser_download_url": "https://ex/geoip.dat", "digest": "sha256:" + "a" * 64},
-            {"name": "geosite.dat", "browser_download_url": "https://ex/geosite.dat"},
-        ],
-    }
-    with pytest.raises(ugf.UpdateError, match="missing SHA256 digest"):
-        ugf.resolve_release_assets(
-            "https://api/latest",
-            _fake_fetch({"https://api/latest": (json.dumps(meta).encode(), 200)}),
-        )

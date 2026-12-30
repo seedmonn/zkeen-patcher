@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Update geoip/geosite .dat on all targets and reload xray/xkeen/geo-updater."""
 from __future__ import annotations
-import json, os, shlex, hashlib, argparse
+import json, os, shlex, hashlib, argparse, re
 from urllib.parse import urlsplit
 
 RELEASE_API_URL = "https://api.github.com/repos/seedmonn/zkeen-patcher/releases/latest"
@@ -76,10 +76,18 @@ def validate_target(t: dict) -> None:
                 raise UpdateError(f"target {t['name']} panel missing {k}")
         base_url = str(t["panel"]["base"]).strip()
         parsed = urlsplit(base_url)
+        hostport = parsed.netloc.rsplit("@", 1)[-1]
+        if hostport.startswith("["):
+            if "]:" in hostport and hostport.split("]:", 1)[1] == "":
+                raise UpdateError(f"target {t['name']} panel.base has empty port")
+        elif ":" in hostport and hostport.rsplit(":", 1)[1] == "":
+            raise UpdateError(f"target {t['name']} panel.base has empty port")
         try:
-            _ = parsed.port
+            port = parsed.port
         except ValueError as exc:
             raise UpdateError(f"target {t['name']} panel.base has invalid port: {exc}") from exc
+        if port is not None and not (1 <= port <= 65535):
+            raise UpdateError(f"target {t['name']} panel.base port must be in 1..65535 (got {port})")
         if parsed.scheme != "https" or not parsed.hostname:
             raise UpdateError(f"target {t['name']} panel.base must use https:// with a valid host")
         validate_panel_verify(t["panel"].get("verify", True), t["name"])
@@ -111,9 +119,15 @@ def restart_urls(base: str) -> list:
     return [f"{b}/panel/api/server/restartXrayService",
             f"{b}/xui/API/server/restartXrayService"]
 
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+def is_valid_sha256(val) -> bool:
+    return isinstance(val, str) and bool(_SHA256_RE.fullmatch(val))
+
 def parse_restart_response(text: str) -> bool:
     try:
-        return bool(json.loads(text).get("success"))
+        data = json.loads(text)
+        return isinstance(data, dict) and data.get("success") is True
     except Exception:
         return False
 
@@ -239,7 +253,7 @@ def restart_xray(base, token, post, timeout=5, verify=True):
             continue
         if status == 404:
             continue
-        if parse_restart_response(text):
+        if 200 <= status < 300 and parse_restart_response(text):
             return True
     return False
 
@@ -395,12 +409,20 @@ def ssh_upload(client, local, remote):
 def remote_sha256(client, path):
     # try sha256sum, fallback openssl
     rc, out, _ = ssh_exec(client, f"sha256sum {shlex.quote(path)} 2>/dev/null || openssl dgst -sha256 {shlex.quote(path)} 2>/dev/null")
+    if rc != 0:
+        return None
     out = out.strip()
     if not out:
         return None
     # sha256sum: "<hex>  <path>"; openssl: "SHA256(<path>)= <hex>"
-    token = out.split()[0]
-    return token if all(c in "0123456789abcdef" for c in token) and len(token) == 64 else (out.split("=")[-1].strip() or None)
+    token = out.split()[0].lower()
+    if is_valid_sha256(token):
+        return token
+    if "=" in out:
+        tail = out.rsplit("=", 1)[-1].strip().lower()
+        if is_valid_sha256(tail):
+            return tail
+    return None
 
 def load_pending_reloads(path):
     if not path or not os.path.exists(path):
@@ -418,11 +440,19 @@ def load_pending_reloads(path):
 def save_pending_reloads(path, pending):
     if not path:
         return
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
     tmp = f"{path}.tmp.{os.getpid()}"
     with open(tmp, "w") as f:
         json.dump({"pending": sorted(pending)}, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
+    dir_fd = os.open(parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 class Deps:
@@ -485,8 +515,10 @@ def _restore(client, deps, geo_dir, remote_name, user="root", sudo_pw=None, expe
         return False, f"{remote_name}: restore failed ({detail})"
     if not expected_sha:
         return False, f"{remote_name}: missing prior SHA256; cannot verify rollback"
+    if not is_valid_sha256(expected_sha):
+        return False, f"{remote_name}: invalid prior SHA256; cannot verify rollback"
     got_sha = deps.remote_sha256(client, f"{geo_dir}/{remote_name}")
-    if got_sha != expected_sha:
+    if not is_valid_sha256(got_sha) or got_sha != expected_sha:
         return False, f"{remote_name}: restored SHA mismatch ({(got_sha or 'none')[:12]} != {expected_sha[:12]})"
     return True, ""
 
@@ -503,6 +535,21 @@ def _rollback_applied(client, deps, geo_dir, applied, pre_shas, user="root", sud
             )
             if not ok:
                 errors.append(msg)
+        except Exception as exc:
+            errors.append(f"{remote}: {exc}")
+    for remote, expected in pre_shas.items():
+        if remote in applied:
+            continue
+        try:
+            if not expected:
+                errors.append(f"{remote}: missing prior SHA256; cannot verify pair rollback")
+                continue
+            if not is_valid_sha256(expected):
+                errors.append(f"{remote}: invalid prior SHA256; cannot verify pair rollback")
+                continue
+            got_sha = deps.remote_sha256(client, f"{geo_dir}/{remote}")
+            if not is_valid_sha256(got_sha) or got_sha != expected:
+                errors.append(f"{remote}: companion SHA mismatch after rollback ({(got_sha or 'none')[:12]} != {expected[:12]})")
         except Exception as exc:
             errors.append(f"{remote}: {exc}")
     return len(errors) == 0, "; ".join(errors)
@@ -546,15 +593,15 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_b
             tgt = f"{geo_dir}/{remote}"
             gsha = golden[rel]["sha"]
             pre_sha = deps.remote_sha256(client, tgt)
+            pre_shas[remote] = pre_sha
             if should_skip_file(pre_sha, gsha, force):
                 _ensure_owner_mode(client, deps, tgt, user=user, sudo_pw=sudo_pw)
                 continue
-            pre_shas[remote] = pre_sha
             tmp = f"/tmp/.zkeen.{remote}.{os.getpid()}"
             deps.ssh_upload(client, golden[rel]["path"], tmp)
             if deps.remote_sha256(client, tmp) != gsha:
                 raise UpdateError(f"{name}: uploaded {remote} SHA mismatch")
-            if not reload_armed and not no_restart and on_before_write is not None:
+            if not reload_armed and on_before_write is not None:
                 on_before_write()
                 reload_armed = True
             cmd, stdin = build_apply_command(geo_dir, remote, tmp, user, has_sudo_pw=bool(sudo_pw))
@@ -565,10 +612,11 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_b
                 applied[remote] = gsha
             post_sha = deps.remote_sha256(client, tgt)
             _record_apply_result(applied, remote, gsha, pre_sha, post_sha, rc, name, err)
+            _ensure_owner_mode(client, deps, tgt, user=user, sudo_pw=sudo_pw)
         if not applied and not force_reload:
             return {"ok": True, "msg": f"{name}: up to date (sha match)", "sha": {}}
         if no_restart:
-            return {"ok": True, "msg": f"{name}: updated {','.join(applied)} (--no-restart; core not restarted)", "sha": applied}
+            return {"ok": True, "msg": f"{name}: updated {','.join(applied)} (--no-restart; core not restarted)", "sha": applied, "needs_reload": bool(applied)}
         try:
             ok = deps.restart_xray(t["panel"]["base"], t["panel"]["token"], verify=panel_verify)
         except TypeError:
@@ -686,15 +734,15 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False, o
             tgt = f"{geo_dir}/{remote}"
             gsha = golden[rel]["sha"]
             pre_sha = deps.remote_sha256(client, tgt)
+            pre_shas[remote] = pre_sha
             if should_skip_file(pre_sha, gsha, force):
                 _ensure_owner_mode(client, deps, tgt, user=user, sudo_pw=sudo_pw)
                 continue
-            pre_shas[remote] = pre_sha
             tmp = f"/tmp/.zkeen.{remote}.{os.getpid()}"
             deps.ssh_upload(client, golden[rel]["path"], tmp)
             if deps.remote_sha256(client, tmp) != gsha:
                 raise UpdateError(f"{name}: uploaded {remote} SHA mismatch")
-            if not reload_armed and not no_restart and on_before_write is not None:
+            if not reload_armed and on_before_write is not None:
                 on_before_write()
                 reload_armed = True
             cmd, stdin = build_apply_command(geo_dir, remote, tmp, user, has_sudo_pw=bool(sudo_pw))
@@ -703,10 +751,11 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False, o
                 applied[remote] = gsha
             post_sha = deps.remote_sha256(client, tgt)
             _record_apply_result(applied, remote, gsha, pre_sha, post_sha, rc, name, err)
+            _ensure_owner_mode(client, deps, tgt, user=user, sudo_pw=sudo_pw)
         if not applied and not force_reload:
             return {"ok": True, "msg": f"{name}: up to date", "sha": {}}
         if no_restart:
-            return {"ok": True, "msg": f"{name}: updated {','.join(applied)} (--no-restart; core not restarted)", "sha": applied}
+            return {"ok": True, "msg": f"{name}: updated {','.join(applied)} (--no-restart; core not restarted)", "sha": applied, "needs_reload": bool(applied)}
         rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
         if rc != 0:
             return {"ok": False, "msg": f"{name}: {restart_cmd} failed (rc={rc}); files written but core NOT restarted", "sha": applied, "needs_reload": True}

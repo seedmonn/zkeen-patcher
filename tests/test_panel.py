@@ -78,3 +78,8 @@ def test_wait_mirror_requires_both_files_when_complete():
         return (b"", 404)
     def sleep_nop(_): pass
     assert ugf.wait_mirror("http://m", golden, 2, get, sleep_nop) is False
+
+
+def test_restart_xray_rejects_non2xx_and_string_success():
+    for status, body in ((500, '{"success":true}'), (200, '{"success":"false"}'), (502, '{"success":true}')):
+        assert ugf.restart_xray("https://h/abc", "TOK", lambda *a, **k: (body, status)) is False

@@ -37,9 +37,12 @@ var directDomains = []string{
 	"sdkconfig.rus.xiaomi.com", "sdkconfig.ad.rus.xiaomi.com",
 	"mcc.russia.inf.miui.com", "tracking.rus.miui.com",
 	"rus-api-bak.ot.miui.com", "cdn.esap.ru",
+	"ru-idm.api.io.mi.com", "ru.resolver.msg.global.xiaomi.net",
 	"common.iot.ruic.lgthinq.com",
 	// Happ support site (unblocked in RU, otherwise routed via ip.dat:IP -> FIN):
 	"www.happ.su",
+	// Apple OCSP/software-update endpoints (unblocked in RU; avoids partial ip.dat fallback vs default block):
+	"ocsp2.apple.com", "mesu.apple.com",
 }
 
 // dlc.dat sections copied into DIRECT.
@@ -206,6 +209,11 @@ func main() {
 	zkeenip := parseGeoIP(zkeenipData, "zkeenip.dat")
 	dlc := parseGeoSite(dlcData, "dlc.dat")
 
+	// ── Step 0b: Validate raw zkeen.dat sections BEFORE patchZkeen merges them ──
+	fmt.Println("\n=== Step 0b: Validate raw zkeen.dat sections ===")
+	check(validateRawZkeen(zkeen), "validate raw zkeen.dat sections")
+	fmt.Println("  All required raw zkeen.dat sections verified ✓")
+
 	// ── Step 1: zkeen-patched.dat ──
 	fmt.Println("\n=== Step 1: zkeen → zkeen-patched ===")
 	zkeenPatched := patchZkeen(zkeen)
@@ -301,6 +309,37 @@ func writeGeoIP(list *router.GeoIPList, path string) {
 	}
 }
 
+var signalExactRootDomains = []string{
+	"signal.org", "signal.art", "signal.group", "signal.link",
+	"signal.me", "signal.tube", "whispersystems.org",
+}
+
+// validateRawZkeen checks each mandatory upstream zkeen.dat section BEFORE patchZkeen merges
+// DOMAINS + OTHER + POLITIC together, so an empty upstream section cannot be masked by siblings.
+func validateRawZkeen(zkeen *router.GeoSiteList) error {
+	if zkeen == nil {
+		return fmt.Errorf("raw zkeen.dat is nil")
+	}
+	counts := map[string]int{}
+	for _, e := range zkeen.Entry {
+		counts[strings.ToUpper(strings.TrimSpace(e.CountryCode))] = len(e.Domain)
+	}
+	for _, req := range []struct {
+		name string
+		min  int
+	}{
+		{"DOMAINS", 100},
+		{"OTHER", 100},
+		{"POLITIC", 50},
+		{sectionYouTube, 1},
+	} {
+		if counts[req.name] < req.min {
+			return fmt.Errorf("raw zkeen.dat section %s too small (%d < %d)", req.name, counts[req.name], req.min)
+		}
+	}
+	return nil
+}
+
 // ── Step 1: patch zkeen.dat ──
 
 func patchZkeen(zkeen *router.GeoSiteList) *router.GeoSiteList {
@@ -324,7 +363,19 @@ func patchZkeen(zkeen *router.GeoSiteList) *router.GeoSiteList {
 		if strings.ToUpper(e.CountryCode) == sectionYouTube {
 			rest = append(rest, e)
 		} else {
-			merged.Domain = append(merged.Domain, e.Domain...)
+			for _, d := range e.Domain {
+				if d.Type == router.Domain_Plain && strings.EqualFold(strings.TrimSpace(d.Value), "signal") {
+					fmt.Printf("    Replace overly broad plain:%s with %d exact Signal root domains\n", d.Value, len(signalExactRootDomains))
+					for _, sd := range signalExactRootDomains {
+						merged.Domain = append(merged.Domain, &router.Domain{
+							Type:  router.Domain_RootDomain,
+							Value: sd,
+						})
+					}
+					continue
+				}
+				merged.Domain = append(merged.Domain, d)
+			}
 		}
 	}
 	merged.Domain = dedupDomains(merged.Domain)
