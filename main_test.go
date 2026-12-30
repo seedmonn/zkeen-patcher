@@ -559,7 +559,7 @@ func TestPatchZkeen_ReplacesPlainSignalSubstring(t *testing.T) {
 		}
 		return false
 	}
-	for _, want := range []string{"signal.org", "chat.signal.org", "signal.me", "whispersystems.org"} {
+	for _, want := range []string{"signal.org", "chat.signal.org", "signal.me", "whispersystems.org", "signalcaptchas.org", "www.signalcaptchas.org"} {
 		if !matchesHost(want) {
 			t.Fatalf("expected Signal host %q to remain matched", want)
 		}
