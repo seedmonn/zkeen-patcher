@@ -312,6 +312,9 @@ func writeGeoIP(list *router.GeoIPList, path string) {
 var signalExactRootDomains = []string{
 	"signal.org", "signal.art", "signal.group", "signal.link",
 	"signal.me", "signal.tube", "whispersystems.org",
+	// Registration / reCAPTCHA (hardcoded in Signal-Android SIGNAL_CAPTCHA_URL);
+	// plain:signal used to substring-match this host — must keep an exact root.
+	"signalcaptchas.org",
 }
 
 // validateRawZkeen checks each mandatory upstream zkeen.dat section BEFORE patchZkeen merges
