@@ -628,7 +628,13 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_b
             return {"ok": True, "msg": f"{name}: up to date (sha match)", "sha": {}}
         if no_restart:
             return {"ok": True, "msg": f"{name}: updated {','.join(applied)} (--no-restart; core not restarted)", "sha": applied, "needs_reload": bool(applied)}
-        pre_pids = _get_xray_pids(deps, client)
+        # Restart-phase SSH (PID probe / systemctl) must soft-fail: files are already
+        # golden on disk, so mid-apply except rollback would undo a good write.
+        try:
+            pre_pids = _get_xray_pids(deps, client)
+        except Exception:
+            # Unknown baseline — continue and only require post-restart liveness.
+            pre_pids = set()
         try:
             ok = deps.restart_xray(t["panel"]["base"], t["panel"]["token"], verify=panel_verify)
         except TypeError:
@@ -636,29 +642,48 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_b
         restarted_via = "xray restarted"
         if not ok:
             # Fallback to SSH restart if panel API failed (e.g. non-standard panel port blocked by DPI)
-            restart_cmd = "systemctl restart x-ui"
-            if needs_sudo(user):
-                restart_cmd = (f"sudo -S -p '' {restart_cmd}" if sudo_pw else f"sudo -n {restart_cmd}")
-            rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
-            if rc == 0:
-                ok = True
-                restarted_via = "xray restarted (via ssh fallback)"
+            try:
+                restart_cmd = "systemctl restart x-ui"
+                if needs_sudo(user):
+                    restart_cmd = (f"sudo -S -p '' {restart_cmd}" if sudo_pw else f"sudo -n {restart_cmd}")
+                rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
+                if rc == 0:
+                    ok = True
+                    restarted_via = "xray restarted (via ssh fallback)"
+            except Exception:
+                ok = False
         if not ok:
             return {"ok": False, "msg": f"{name}: restart API failed; files written but xray NOT restarted", "sha": applied, "needs_reload": True}
         deps.sleep(5)
-        post_pids = _get_xray_pids(deps, client)
+        try:
+            post_pids = _get_xray_pids(deps, client)
+        except Exception as e:
+            return {
+                "ok": False,
+                "msg": f"{name}: xray post-check failed ({e}); files written, health unknown",
+                "sha": applied,
+                "needs_reload": True,
+            }
         pid_changed = bool(post_pids) and (not pre_pids or bool(post_pids - pre_pids))
         if post_pids and not pid_changed and restarted_via == "xray restarted":
             # Panel API returned success, but Xray kept its pre-restart PID; escalate to SSH restart.
-            restart_cmd = "systemctl restart x-ui"
-            if needs_sudo(user):
-                restart_cmd = (f"sudo -S -p '' {restart_cmd}" if sudo_pw else f"sudo -n {restart_cmd}")
-            rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
-            if rc == 0:
-                restarted_via = "xray restarted (via ssh fallback after stale PID)"
-                deps.sleep(5)
-                post_pids = _get_xray_pids(deps, client)
-                pid_changed = bool(post_pids) and (not pre_pids or bool(post_pids - pre_pids))
+            try:
+                restart_cmd = "systemctl restart x-ui"
+                if needs_sudo(user):
+                    restart_cmd = (f"sudo -S -p '' {restart_cmd}" if sudo_pw else f"sudo -n {restart_cmd}")
+                rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
+                if rc == 0:
+                    restarted_via = "xray restarted (via ssh fallback after stale PID)"
+                    deps.sleep(5)
+                    post_pids = _get_xray_pids(deps, client)
+                    pid_changed = bool(post_pids) and (not pre_pids or bool(post_pids - pre_pids))
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "msg": f"{name}: stale-PID ssh restart failed ({e}); files written, reload unverified",
+                    "sha": applied,
+                    "needs_reload": True,
+                }
         if pid_changed:
             what = f"updated {','.join(applied)}" if applied else "pending reload completed"
             return {"ok": True, "msg": f"{name}: {what} + {restarted_via}", "sha": applied}
@@ -789,12 +814,32 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False, o
             return {"ok": True, "msg": f"{name}: up to date", "sha": {}}
         if no_restart:
             return {"ok": True, "msg": f"{name}: updated {','.join(applied)} (--no-restart; core not restarted)", "sha": applied, "needs_reload": bool(applied)}
-        pre_pids = _get_xray_pids(deps, client)
-        rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
+        # Restart-phase SSH faults must soft-fail — files are already golden.
+        try:
+            pre_pids = _get_xray_pids(deps, client)
+        except Exception:
+            pre_pids = set()
+        try:
+            rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
+        except Exception as e:
+            return {
+                "ok": False,
+                "msg": f"{name}: {restart_cmd} failed ({e}); files written but core NOT restarted",
+                "sha": applied,
+                "needs_reload": True,
+            }
         if rc != 0:
             return {"ok": False, "msg": f"{name}: {restart_cmd} failed (rc={rc}); files written but core NOT restarted", "sha": applied, "needs_reload": True}
         deps.sleep(5)
-        post_pids = _get_xray_pids(deps, client)
+        try:
+            post_pids = _get_xray_pids(deps, client)
+        except Exception as e:
+            return {
+                "ok": False,
+                "msg": f"{name}: xray post-check failed ({e}); files written, health unknown",
+                "sha": applied,
+                "needs_reload": True,
+            }
         if post_pids and (not pre_pids or bool(post_pids - pre_pids)):
             what = "updated" if applied else "pending reload completed"
             return {"ok": True, "msg": f"{name}: {what} + router xray restarted", "sha": applied}

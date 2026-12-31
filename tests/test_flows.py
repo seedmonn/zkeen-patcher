@@ -898,3 +898,87 @@ def test_apply_router_stale_pid_keeps_pending_reload(tmp_path):
     assert r.get("needs_reload") is True
     assert "PID unchanged" in r["msg"]
     assert d.box["/opt/etc/xray/dat/ip.dat"] == b"NEW_IP"
+
+
+def test_apply_xui_pre_restart_pid_probe_exception_keeps_files_and_restarts(tmp_path):
+    # Regression (c7e78be): pre-restart pgrep SSH timeout must NOT hit mid-apply
+    # except and roll back golden files. Unknown baseline → continue restart.
+    t = {"name": "FIN", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "seedmon"},
+         "geo_dir": "/d", "sudo_password": "PW", "panel": {"base": "b", "token": "t"}}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    real_exec = d.ssh_exec
+    pre_probe_blips = {"n": 0}
+
+    def flaky_pre_pgrep(client, cmd, stdin_data=None):
+        if "pgrep" in cmd and d.restarts_done == 0 and pre_probe_blips["n"] == 0:
+            pre_probe_blips["n"] += 1
+            raise ugf.UpdateError("ssh_exec timed out after 60s: pgrep -x xray")
+        return real_exec(client, cmd, stdin_data=stdin_data)
+
+    d.ssh_exec = flaky_pre_pgrep
+    r = ugf.apply_xui(t, golden, force=False, deps=d)
+    assert r["ok"] is True, r["msg"]
+    assert "rolled back" not in r["msg"] and "ROLLBACK" not in r["msg"]
+    assert d.box["/d/ip.dat"] == b"NEW_IP"
+    assert d.box["/d/geo.dat"] == b"NEW_GEO"
+    assert not any(re.search(r"mv -f \S+\.bak\b", c) for c, _ in d.exec_log)
+
+
+def test_apply_xui_post_check_exception_keeps_files(tmp_path):
+    # After successful write+restart, post-PID pgrep SSH timeout must soft-fail
+    # and KEEP new geo — mid-apply except rollback is wrong.
+    t = {"name": "FIN", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "seedmon"},
+         "geo_dir": "/d", "sudo_password": "PW", "panel": {"base": "b", "token": "t"}}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    real_exec = d.ssh_exec
+
+    def flaky_post_pgrep(client, cmd, stdin_data=None):
+        if "pgrep" in cmd and d.restarts_done > 0:
+            raise ugf.UpdateError("ssh_exec timed out after 60s: pgrep -x xray")
+        return real_exec(client, cmd, stdin_data=stdin_data)
+
+    d.ssh_exec = flaky_post_pgrep
+    r = ugf.apply_xui(t, golden, force=False, deps=d)
+    assert r["ok"] is False
+    assert "post-check failed" in r["msg"]
+    assert "health unknown" in r["msg"]
+    assert r.get("needs_reload") is True
+    assert "rolled back" not in r["msg"] and "ROLLBACK" not in r["msg"]
+    assert d.box["/d/ip.dat"] == b"NEW_IP"
+    assert d.box["/d/geo.dat"] == b"NEW_GEO"
+    assert not any(re.search(r"mv -f \S+\.bak\b", c) for c, _ in d.exec_log)
+
+
+def test_apply_router_restart_exception_keeps_files(tmp_path):
+    # restart_cmd SSH timeout after successful writes must soft-fail, not roll back.
+    t = {"name": "ROUTER", "kind": "router", "ssh": {"host": "r", "port": 22, "user": "root"},
+         "geo_dir": "/opt/etc/xray/dat"}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    d.box = {"/opt/etc/xray/dat/ip.dat": b"OLD_IP", "/opt/etc/xray/dat/geo.dat": b"OLD_GEO"}
+    real_exec = d.ssh_exec
+
+    def flaky_restart(client, cmd, stdin_data=None):
+        if "xkeen -restart" in cmd:
+            raise ugf.UpdateError("ssh_exec timed out after 60s: xkeen -restart")
+        return real_exec(client, cmd, stdin_data=stdin_data)
+
+    d.ssh_exec = flaky_restart
+    r = ugf.apply_router(t, golden, force=False, deps=d)
+    assert r["ok"] is False
+    assert "xkeen -restart failed" in r["msg"]
+    assert r.get("needs_reload") is True
+    assert "rolled back" not in r["msg"] and "ROLLBACK" not in r["msg"]
+    assert d.box["/opt/etc/xray/dat/ip.dat"] == b"NEW_IP"
+    assert d.box["/opt/etc/xray/dat/geo.dat"] == b"NEW_GEO"
