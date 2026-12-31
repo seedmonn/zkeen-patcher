@@ -474,11 +474,22 @@ def probe_target(t, deps):
     finally:
         c.close()
 
-def _post_check_xray(deps, client):
+def _get_xray_pids(deps, client):
     # Match exact Xray process comm names only (never pgrep -f, which falsely matches
     # log readers like `xzcat xray-debug.log.xz`).
     rc, out, _ = deps.ssh_exec(client, "pgrep -x xray || pgrep -x xray-linux-amd6 || pgrep -x xray-linux-arm6")
-    return rc == 0 and out.strip() != ""
+    if rc != 0 or not out:
+        return set()
+    return {tok for tok in out.split() if tok.isdigit()}
+
+
+def _post_check_xray(deps, client, pre_pids=None):
+    pids = _get_xray_pids(deps, client)
+    if not pids:
+        return False
+    if pre_pids:
+        return bool(pids - set(pre_pids))
+    return True
 
 
 def _ensure_owner_mode(client, deps, target_path, user="root", sudo_pw=None, expected="0:0 644"):
@@ -617,6 +628,7 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_b
             return {"ok": True, "msg": f"{name}: up to date (sha match)", "sha": {}}
         if no_restart:
             return {"ok": True, "msg": f"{name}: updated {','.join(applied)} (--no-restart; core not restarted)", "sha": applied, "needs_reload": bool(applied)}
+        pre_pids = _get_xray_pids(deps, client)
         try:
             ok = deps.restart_xray(t["panel"]["base"], t["panel"]["token"], verify=panel_verify)
         except TypeError:
@@ -634,9 +646,30 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_b
         if not ok:
             return {"ok": False, "msg": f"{name}: restart API failed; files written but xray NOT restarted", "sha": applied, "needs_reload": True}
         deps.sleep(5)
-        if _post_check_xray(deps, client):
+        post_pids = _get_xray_pids(deps, client)
+        pid_changed = bool(post_pids) and (not pre_pids or bool(post_pids - pre_pids))
+        if post_pids and not pid_changed and restarted_via == "xray restarted":
+            # Panel API returned success, but Xray kept its pre-restart PID; escalate to SSH restart.
+            restart_cmd = "systemctl restart x-ui"
+            if needs_sudo(user):
+                restart_cmd = (f"sudo -S -p '' {restart_cmd}" if sudo_pw else f"sudo -n {restart_cmd}")
+            rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
+            if rc == 0:
+                restarted_via = "xray restarted (via ssh fallback after stale PID)"
+                deps.sleep(5)
+                post_pids = _get_xray_pids(deps, client)
+                pid_changed = bool(post_pids) and (not pre_pids or bool(post_pids - pre_pids))
+        if pid_changed:
             what = f"updated {','.join(applied)}" if applied else "pending reload completed"
             return {"ok": True, "msg": f"{name}: {what} + {restarted_via}", "sha": applied}
+        if post_pids:
+            # Xray remained alive on the pre-restart PID; keep pending-reload armed without rolling back healthy files.
+            return {
+                "ok": False,
+                "msg": f"{name}: xray PID unchanged after restart ({','.join(sorted(post_pids))}); reload unverified",
+                "sha": applied,
+                "needs_reload": True,
+            }
         # rollback — only files written this run; verify restored SHAs + xray health
         rb_files_ok, rb_err = _rollback_applied(client, deps, geo_dir, applied, pre_shas, user=user, sudo_pw=sudo_pw)
         try:
@@ -756,13 +789,22 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False, o
             return {"ok": True, "msg": f"{name}: up to date", "sha": {}}
         if no_restart:
             return {"ok": True, "msg": f"{name}: updated {','.join(applied)} (--no-restart; core not restarted)", "sha": applied, "needs_reload": bool(applied)}
+        pre_pids = _get_xray_pids(deps, client)
         rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
         if rc != 0:
             return {"ok": False, "msg": f"{name}: {restart_cmd} failed (rc={rc}); files written but core NOT restarted", "sha": applied, "needs_reload": True}
         deps.sleep(5)
-        if _post_check_xray(deps, client):
+        post_pids = _get_xray_pids(deps, client)
+        if post_pids and (not pre_pids or bool(post_pids - pre_pids)):
             what = "updated" if applied else "pending reload completed"
             return {"ok": True, "msg": f"{name}: {what} + router xray restarted", "sha": applied}
+        if post_pids:
+            return {
+                "ok": False,
+                "msg": f"{name}: xray PID unchanged after {restart_cmd} ({','.join(sorted(post_pids))}); reload unverified",
+                "sha": applied,
+                "needs_reload": True,
+            }
         # rollback — only files written this run; verify restored SHAs + xray health
         rb_files_ok, rb_err = _rollback_applied(client, deps, geo_dir, applied, pre_shas, user=user, sudo_pw=sudo_pw)
         rrc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))

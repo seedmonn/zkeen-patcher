@@ -18,6 +18,11 @@ class FakeDeps:
         self.file_meta = {}  # optional path -> "uid:gid mode" (defaults to "0:0 644")
         self.sync_rc = 0
         self.sync_writes = None  # optional dict path -> bytes written by sync_cmd
+        self._xray_pid = 1234
+        self.restarts_done = 0
+        self.panel_restart_pid_stuck = False
+        self.ssh_restart_pid_stuck = False
+        self.router_restart_pid_stuck = False
 
     def ssh_connect(self, spec): return "CLIENT"
 
@@ -47,6 +52,10 @@ class FakeDeps:
                 self.box.update(self.sync_writes)
         elif "systemctl restart x-ui" in cmd:
             rc = 0 if (self.systemctl_restart_ok if self.systemctl_restart_ok is not None else self.restart_ok) else 1
+            if rc == 0:
+                self.restarts_done += 1
+                if not self.ssh_restart_pid_stuck:
+                    self._xray_pid += 1
         elif cmd.startswith("sudo -S") or cmd.startswith("sudo -n sh -c") or cmd.startswith("sh -c"):
             # rollback restore: "set -e; [ -f <bak> ]; mv -f <bak> <tgt>"
             is_restore = bool(re.search(r"mv -f \S+\.bak\b", cmd))
@@ -72,14 +81,26 @@ class FakeDeps:
                     tmp, tgt = m.group(1), m.group(2)
                     self.box[tgt] = self.uploads.get(tmp, b"")
         elif "pgrep" in cmd:
-            alive = self.xray_alive_seq.pop(0) if self.xray_alive_seq else self.xray_alive
-            out = "1234\n" if alive else ""
+            if self.xray_alive_seq and self.restarts_done > 0:
+                alive = self.xray_alive_seq.pop(0)
+            else:
+                alive = self.xray_alive
+            out = f"{self._xray_pid}\n" if alive else ""
             rc = 0 if alive else 1
-        elif "xkeen -restart" in cmd:
+        elif "xkeen -restart" in cmd or "systemctl restart xray" in cmd:
             rc = self.xkeen_rc
+            if rc == 0:
+                self.restarts_done += 1
+                if not self.router_restart_pid_stuck:
+                    self._xray_pid += 1
         return rc, out, ""
 
-    def restart_xray(self, base, token, post=None): return self.restart_ok
+    def restart_xray(self, base, token, post=None):
+        if self.restart_ok:
+            self.restarts_done += 1
+            if not self.panel_restart_pid_stuck:
+                self._xray_pid += 1
+        return self.restart_ok
 
     def wait_mirror(self, mirror, golden_, timeout, get=None, sleep=None): return False
 
@@ -819,3 +840,61 @@ def test_save_pending_reloads_fsyncs_file_and_dir(tmp_path):
         ugf.save_pending_reloads(str(sf), {"FIN", "EST"})
     assert len(fsync_calls) >= 2, fsync_calls
     assert ugf.load_pending_reloads(str(sf)) == {"EST", "FIN"}
+
+
+def test_post_check_xray_detects_pid_change():
+    d = FakeDeps()
+    assert ugf._post_check_xray(d, "CLIENT", pre_pids={"1234"}) is False
+    d._xray_pid = 1235
+    assert ugf._post_check_xray(d, "CLIENT", pre_pids={"1234"}) is True
+
+
+def test_apply_xui_stale_pid_triggers_ssh_fallback_and_succeeds(tmp_path):
+    t = {"name": "LV-1", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "seedmon"},
+         "geo_dir": "/d", "panel": {"base": "https://lv1-panel.zyulkov.ru:8443/p", "token": "t"}}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    d.panel_restart_pid_stuck = True
+    r = ugf.apply_xui(t, golden, force=False, deps=d)
+    assert r["ok"] is True, r["msg"]
+    assert "ssh fallback after stale PID" in r["msg"]
+    assert not r.get("needs_reload")
+    assert any("systemctl restart x-ui" in c for c, _ in d.exec_log)
+
+
+def test_apply_xui_stale_pid_after_both_restarts_keeps_pending_reload(tmp_path):
+    t = {"name": "LV-1", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "seedmon"},
+         "geo_dir": "/d", "panel": {"base": "https://lv1-panel.zyulkov.ru:8443/p", "token": "t"}}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    d.panel_restart_pid_stuck = True
+    d.ssh_restart_pid_stuck = True
+    r = ugf.apply_xui(t, golden, force=False, deps=d)
+    assert r["ok"] is False
+    assert r.get("needs_reload") is True
+    assert "PID unchanged" in r["msg"]
+    assert d.box["/d/ip.dat"] == b"NEW_IP"  # healthy files preserved, not rolled back
+    assert any("systemctl restart x-ui" in c for c, _ in d.exec_log)
+
+
+def test_apply_router_stale_pid_keeps_pending_reload(tmp_path):
+    t = {"name": "ROUTER", "kind": "router", "ssh": {"host": "r", "port": 22, "user": "root"},
+         "geo_dir": "/opt/etc/xray/dat"}
+    golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+              "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    d = FakeDeps()
+    d.box = {"/opt/etc/xray/dat/ip.dat": b"OLD_IP", "/opt/etc/xray/dat/geo.dat": b"OLD_GEO"}
+    d.router_restart_pid_stuck = True
+    r = ugf.apply_router(t, golden, force=False, deps=d)
+    assert r["ok"] is False
+    assert r.get("needs_reload") is True
+    assert "PID unchanged" in r["msg"]
+    assert d.box["/opt/etc/xray/dat/ip.dat"] == b"NEW_IP"
