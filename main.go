@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -18,8 +19,10 @@ import (
 var youtubeKW = []string{"youtube", "youtu.be", "ytimg", "googlevideo", "withyoutube"}
 
 var extraDomains = []string{
-	"rulate.ru", "hentailib.me", "mangalib.me", "cdnlibs.org", "hentaicdn.org",
+	"hentailib.me", "mangalib.me", "cdnlibs.org", "hentaicdn.org",
 	"shlib.life", "ranobelib.me", "bllate.org", "z.ai", "computop-paygate.com",
+	// Moved out of DIRECT (recurring residential TSPU mid-body stalls at 14-22 KiB; works cleanly on FIN):
+	"redditstatus.com", "hayya.ae", "yangofellowship.com", "2gis.com.cy", "2gis.cz",
 	// International ByteDance / TikTok CDN & mobile API domains omitted from dlc.dat:TIKTOK
 	// (upstream keeps them in BYTEDANCE alongside ~900 CN-only domains):
 	"ibyteimg.com", "ibytedtos.com", "bytetos.com", "byteeffecttos-g.com",
@@ -29,6 +32,8 @@ var extraDomains = []string{
 	"amemv.com", "bytedance.com",
 }
 
+// Explicit DIRECT entries. Prefix "full:" creates an exact Domain_Full rule without
+// removing a parent RootDomain from DOMAINS; bare entries create Domain_RootDomain.
 var directDomains = []string{
 	"grabcad.com",
 	// RU IoT endpoints resolving to RU IPs but otherwise shadowed by broader mi.com/miui.com/lgthinq.com in DOMAINS:
@@ -38,11 +43,49 @@ var directDomains = []string{
 	"mcc.russia.inf.miui.com", "tracking.rus.miui.com",
 	"rus-api-bak.ot.miui.com", "cdn.esap.ru",
 	"ru-idm.api.io.mi.com", "ru.resolver.msg.global.xiaomi.net",
+	"full:jupiter.rus.sys.miui.com",
 	"common.iot.ruic.lgthinq.com",
 	// Happ support site (unblocked in RU, otherwise routed via ip.dat:IP -> FIN):
 	"www.happ.su",
 	// Apple OCSP/software-update endpoints (unblocked in RU; avoids partial ip.dat fallback vs default block):
 	"ocsp2.apple.com", "mesu.apple.com",
+	// RU/regional services and FIN-blocked anti-VPN endpoints verified across RU Lentel/Beget/Timeweb vs FIN:
+	"full:rulate.ru", "full:tl.rulate.ru",
+	"full:www.samsungstore.ru",
+	"full:pinme.ru", "full:www.pinme.ru",
+	"full:i.imgur.com", "full:imgur.com", "full:www.imgur.com",
+	"full:archive.ph",
+	"full:ru.roborock.com",
+	"full:www.melbicom.ru",
+	"full:it-tehnik.ru", "full:www.it-tehnik.ru",
+	"full:habrastorage.org", "full:web.habrastorage.org",
+	"full:le-production.tv", "full:www.le-production.tv",
+	// Public Google static fonts/CRL and Android connectivity check (verified RU direct, ~105ms faster):
+	"full:fonts.gstatic.com", "full:fonts.googleapis.com", "full:c.pki.goog",
+	"full:connectivitycheck.gstatic.com", "full:connectivitycheck.gstatic.cn",
+}
+
+// Domains dropped when importing dlc.dat sections into DIRECT:
+// - 5 domains experiencing recurring residential RU TSPU stalls (moved into DOMAINS above);
+// - 7 hijacked/parked/expired legacy RU domains (casinos, parked GoDaddy, expired).
+var directDropDomains = map[string]bool{
+	// Moved to DOMAINS (VPN):
+	"redditstatus.com":    true,
+	"hayya.ae":            true,
+	"yangofellowship.com": true,
+	"2gis.com.cy":         true,
+	"2gis.cz":             true,
+	// Hijacked / parked / expired upstream DIRECT entries:
+	"kopeysk-okrug.ru":             true,
+	"o-uchi.ru":                    true,
+	"xn--80abucjiibhv9a.xn--p1ai":  true,
+	"admtuapse.ru":                 true,
+	"netschool.website":            true,
+	"ozon.app":                     true,
+	"dahlmessenger.com":            true,
+	"ads.dahlmessenger.com":        true,
+	"adsapp.dahlmessenger.com":     true,
+	"stats.dahlmessenger.com":      true,
 }
 
 // dlc.dat sections copied into DIRECT.
@@ -95,7 +138,10 @@ const (
 )
 
 func isYouTube(d *router.Domain) bool {
-	v := strings.ToLower(d.Value)
+	v := strings.ToLower(strings.TrimSpace(d.Value))
+	if v == "yt.be" || strings.HasSuffix(v, ".yt.be") {
+		return true
+	}
 	for _, kw := range youtubeKW {
 		if strings.Contains(v, kw) {
 			return true
@@ -249,6 +295,25 @@ func main() {
 	fmt.Println("\n=== Step 6: zkeenip → zkeenip-patched ===")
 	zkeenipPatched := patchZkeenip(zkeenip)
 
+	// ── Step 6b: Prune covered duplicate rules (exact-content, attribute-preserving) ──
+	fmt.Println("\n=== Step 6b: Prune covered duplicates ===")
+	for _, sec := range merged.Entry {
+		before := len(sec.Domain)
+		sec.Domain = pruneCoveredNames(sec.Domain)
+		if before != len(sec.Domain) {
+			fmt.Printf("  geosite %s: %d → %d (-%d covered)\n", sec.CountryCode, before, len(sec.Domain), before-len(sec.Domain))
+		}
+	}
+	for _, sec := range zkeenipPatched.Entry {
+		if strings.ToUpper(sec.CountryCode) == sectionIP {
+			before := len(sec.Cidr)
+			sec.Cidr = pruneCoveredIPv4(sec.Cidr)
+			if before != len(sec.Cidr) {
+				fmt.Printf("  geoip %s: %d → %d (-%d covered)\n", sec.CountryCode, before, len(sec.Cidr), before-len(sec.Cidr))
+			}
+		}
+	}
+
 	// ── Step 7: Fail-closed output validation (before publishing .dat pair) ──
 	fmt.Println("\n=== Step 7: Validate build outputs ===")
 	check(validateBuildOutputs(merged, zkeenipPatched, len(extraIPs)), "validate build outputs")
@@ -309,9 +374,154 @@ func writeGeoIP(list *router.GeoIPList, path string) {
 	}
 }
 
-var signalExactRootDomains = []string{
-	"signal.org", "signal.art", "signal.group", "signal.link",
-	"signal.me", "signal.tube", "whispersystems.org",
+type plainReplacement struct {
+	roots []string
+	full  []string
+}
+
+// Overly broad upstream Domain_Plain substrings replaced with exact RootDomain + protective Full rules
+// to prevent substring false-positive leaks (e.g. plain:signal -> bitrix24/onesignal, plain:cursor -> Yandex Maps,
+// plain:samsung -> samsungstore.ru, plain:rezka -> berezka-tender.ru, plain:intel. -> profintel.ru).
+var plainDomainReplacements = map[string]plainReplacement{
+	"signal": {
+		roots: []string{"signal.org", "signal.art", "signal.group", "signal.link", "signal.me", "signal.tube", "whispersystems.org"},
+	},
+	// 5 redundant broad plains whose core domains already exist via exact rules:
+	"cloudflare": {},
+	"discord": {
+		full: []string{"betterdiscord.app", "discord.js.org", "discordbotlist.com"},
+	},
+	"telegram": {
+		full: []string{"columbustelegram.com", "leadertelegram.com", "mymalonetelegram.com", "superiortelegram.com", "www.columbustelegram.com", "www.superiortelegram.com"},
+	},
+	"antigravity": {
+		full: []string{"www.antigravity.tech"},
+	},
+	"gemini.": {
+		full: []string{"gemini.edu", "gemini.no", "gemini.pl", "www.gemini.no"},
+	},
+	// 17 high/critical-risk substring traps replaced with verified exact roots + protective full hosts:
+	"cursor": {
+		roots: []string{"cursor-cdn.com", "cursor.com", "cursor.sh", "cursor.so", "cursorapi.com", "cursorvm.com"},
+		full:  []string{"cursorinfo.co.il", "cursor.style", "custom-cursor.com", "cute-cursors.com", "sweezy-cursors.com"},
+	},
+	"samsung": {
+		roots: []string{
+			"gsl.samsunggsl.com", "samsung", "samsung-gamelauncher.com", "samsung.com", "samsung.com.cn",
+			"samsungacr.com", "samsungadhub.com", "samsungads.com", "samsungapis.com", "samsungapps.com",
+			"samsungcareplus.com", "samsungcheckout.com", "samsungcloud.com", "samsungcloud.tv", "samsungcloudcdn.com",
+			"samsungcloudcn.com", "samsungcloudsolution.com", "samsungcloudsolution.net", "samsungconsent.com",
+			"samsungdm.com", "samsungeshop.com.cn", "samsunggalaxyfriends.com", "samsunghealth.com", "samsunghealthcn.com",
+			"samsungiotcloud.com", "samsungiots.com", "samsungknox.com", "samsungmembers.com", "samsungmobilepress.com",
+			"samsungosp.com", "samsungotn.net", "samsungpositioning.com", "samsungqbe.com", "samsungrs.com",
+			"samsungtvplus.com", "samsungweather.com",
+		},
+		full: []string{"asset.samsungvisioncloud.com", "samsung.com.bo", "samsungbiologics.com"},
+	},
+	"rezka": {
+		roots: []string{
+			"hdrezka-home.tv", "hdrezka.ac", "hdrezka.ag", "hdrezka.cm", "hdrezka.co", "hdrezka.inc",
+			"hdrezka.me", "hdrezka.org", "hdrezka.sh", "hdrezka.site", "hdrezka.website",
+			"rezka-tv.org", "rezka-ua.tv", "rezka.ag", "rezka.fi", "rezka.si", "statichdrezka.ac",
+		},
+	},
+	"intel.": {
+		roots: []string{
+			"exploreintel.com", "intel.ac", "intel.ae", "intel.af", "intel.ag", "intel.ai", "intel.ar", "intel.at",
+			"intel.az", "intel.ba", "intel.bg", "intel.bh", "intel.bi", "intel.bo", "intel.bs", "intel.by",
+			"intel.ca", "intel.cc", "intel.cg", "intel.ch", "intel.cl", "intel.cm", "intel.cn", "intel.co",
+			"intel.co.ae", "intel.co.cr", "intel.co.id", "intel.co.il", "intel.co.jp", "intel.co.kr", "intel.co.uk", "intel.co.za",
+			"intel.com", "intel.com.ar", "intel.com.au", "intel.com.bo", "intel.com.br", "intel.com.cn", "intel.com.co", "intel.com.ec",
+			"intel.com.hk", "intel.com.jm", "intel.com.mx", "intel.com.my", "intel.com.pe", "intel.com.ph", "intel.com.pr", "intel.com.py",
+			"intel.com.tr", "intel.com.tw", "intel.com.uy", "intel.com.ve", "intel.cr", "intel.cu", "intel.cz", "intel.de",
+			"intel.dev", "intel.dk", "intel.dz", "intel.ec", "intel.ee", "intel.eg", "intel.es", "intel.eu",
+			"intel.fi", "intel.fr", "intel.gd", "intel.ge", "intel.gg", "intel.gl", "intel.gm", "intel.gr",
+			"intel.gs", "intel.gt", "intel.gy", "intel.hk", "intel.hn", "intel.ht", "intel.hu", "intel.id",
+			"intel.ie", "intel.in", "intel.io", "intel.it", "intel.je", "intel.jo", "intel.jp", "intel.ke",
+			"intel.la", "intel.lc", "intel.lk", "intel.lt", "intel.lu", "intel.ly", "intel.ma", "intel.md",
+			"intel.me", "intel.mg", "intel.mk", "intel.mn", "intel.mp", "intel.mt", "intel.mu", "intel.mw",
+			"intel.mx", "intel.my", "intel.ng", "intel.nl", "intel.nu", "intel.nz", "intel.pa", "intel.pe",
+			"intel.ph", "intel.pl", "intel.pn", "intel.re", "intel.ro", "intel.ru", "intel.rw", "intel.sa",
+			"intel.sc", "intel.se", "intel.sg", "intel.si", "intel.sk", "intel.sn", "intel.sr", "intel.st",
+			"intel.sv", "intel.sx", "intel.tf", "intel.tj", "intel.tl", "intel.tm", "intel.tn", "intel.tt",
+			"intel.tv", "intel.tw", "intel.uk", "intel.us", "intel.uy", "intel.uz", "intel.vg", "intel.vn",
+			"intel.vu", "intel.wf", "intel.yt", "poweredbyintel.com", "researchintel.com",
+		},
+		full: []string{"www.mintel.com", "agrointel.ro", "atlasintel.org", "gtaintel.com", "lucintel.com", "promintel.com", "vrmintel.com", "www.atlasintel.org"},
+	},
+	"docker": {
+		roots: []string{"docker-cn.com", "docker.com", "docker.io", "dockercon.com", "dockerstatic.com", "dockerstatus.com"},
+		full:  []string{"dunedocker.app", "obdocker.com"},
+	},
+	"intercom": {
+		roots: []string{
+			"au.intercom-attachments.com", "intercom-attachments-1.com", "intercom-attachments-2.com",
+			"intercom-attachments-3.com", "intercom-attachments-4.com", "intercom-attachments-5.com",
+			"intercom-attachments-6.com", "intercom-attachments-7.com", "intercom-attachments-8.com",
+			"intercom-attachments-9.com", "intercom-attachments.eu", "intercom-chat.com", "intercom-help.eu",
+			"intercom-mail.com", "intercom-mail.eu", "intercom-messenger.com", "intercom-sheets.com",
+			"intercom.com", "intercom.help", "intercom.io", "intercomassets.com", "intercomassets.eu",
+			"intercomcdn.com", "intercomcdn.eu", "intercomusercontent.com", "www.intercom-reporting.com",
+		},
+	},
+	"e-catalog": {
+		roots: []string{"e-catalog.co.uk", "e-catalog.com"},
+	},
+	"makita": {
+		roots: []string{
+			"makita.co.jp", "makita.co.nz", "makita.co.za", "makita.com", "makita.com.br",
+			"makita.de", "makita.es", "makita.fr", "makita.nl", "makita.pl", "makitatools.com", "makitauk.com",
+		},
+		full: []string{"www.makita.ca"},
+	},
+	"nike.": {
+		roots: []string{
+			"nike.ae", "nike.cl", "nike.cn", "nike.com", "nike.com.ar", "nike.com.br", "nike.com.cn",
+			"nike.com.co", "nike.com.hk", "nike.com.kw", "nike.com.pe", "nike.com.uy", "nike.hk",
+			"nike.in", "nike.jp", "nike.net", "nike.qa", "nike.ru", "nike.sa", "nike.us", "static-nike.com",
+		},
+	},
+	"copilot": {
+		roots: []string{
+			"copilot-proxy.githubusercontent.com", "copilot-stg.com",
+			"copilot-telemetry-service.githubusercontent.com", "copilot-telemetry.githubusercontent.com",
+			"copilot-workspace.githubnext.com", "copilot.cloud.microsoft", "copilot.com",
+			"copilot.microsoft.com", "copilotprodattachments.blob.core.windows.net",
+			"githubcopilot.com", "m365copilot.com",
+		},
+		full: []string{"www.copilot.money"},
+	},
+	"notion": {
+		roots: []string{"makenotion.com", "notion-static.com", "notion-status.com", "notion.com", "notion.new", "notion.site", "notion.so", "notionusercontent.com"},
+		full:  []string{"notionpress.com", "printnotion.com"},
+	},
+	"ficbook": {
+		roots: []string{"ficbook.group", "ficbook.net", "ficbook.site"},
+		full:  []string{"chinascientificbooks.com", "scientificbooks.net", "www.pacificbookstores.com"},
+	},
+	"kemono": {
+		roots: []string{"kemono.cr", "kemono.im", "kemono.party"},
+		full:  []string{"kemono-friends.jp"},
+	},
+	"rentry.": {
+		roots: []string{"rentry.co", "rentry.org"},
+		full:  []string{"fairentry.com"},
+	},
+	"framer": {
+		roots: []string{"framer.ai", "framer.app", "framer.com", "framer.link", "framer.media", "framer.website", "framercanvas.com", "framerstatic.com", "framerusercontent.com"},
+		full:  []string{"framerate.site", "completeframers.com"},
+	},
+	"vans.": {
+		roots: []string{
+			"vans.cl", "vans.co.il", "vans.co.jp", "vans.co.kr", "vans.co.uk", "vans.co.za", "vans.com",
+			"vans.com.ar", "vans.com.au", "vans.com.br", "vans.com.co", "vans.com.gt", "vans.com.pe",
+			"vans.com.tr", "vans.com.uy", "vans.eu", "vans.mx",
+		},
+		full: []string{"avans.nl", "bavans.fr", "brugginkcaravans.nl", "caravans.net", "caravans.nl", "www.bavans.fr", "www.brugginkcaravans.nl", "www.caravans.nl"},
+	},
+	"espares.": {
+		roots: []string{"espares.co.uk", "espares.de", "espares.es", "espares.fr", "espares.ie", "espares.it"},
+	},
 }
 
 // validateRawZkeen checks each mandatory upstream zkeen.dat section BEFORE patchZkeen merges
@@ -364,15 +574,24 @@ func patchZkeen(zkeen *router.GeoSiteList) *router.GeoSiteList {
 			rest = append(rest, e)
 		} else {
 			for _, d := range e.Domain {
-				if d.Type == router.Domain_Plain && strings.EqualFold(strings.TrimSpace(d.Value), "signal") {
-					fmt.Printf("    Replace overly broad plain:%s with %d exact Signal root domains\n", d.Value, len(signalExactRootDomains))
-					for _, sd := range signalExactRootDomains {
-						merged.Domain = append(merged.Domain, &router.Domain{
-							Type:  router.Domain_RootDomain,
-							Value: sd,
-						})
+				if d.Type == router.Domain_Plain {
+					key := strings.ToLower(strings.TrimSpace(d.Value))
+					if repl, ok := plainDomainReplacements[key]; ok {
+						fmt.Printf("    Replace overly broad plain:%s with %d root + %d full exact rules\n", d.Value, len(repl.roots), len(repl.full))
+						for _, rd := range repl.roots {
+							merged.Domain = append(merged.Domain, &router.Domain{
+								Type:  router.Domain_RootDomain,
+								Value: rd,
+							})
+						}
+						for _, fd := range repl.full {
+							merged.Domain = append(merged.Domain, &router.Domain{
+								Type:  router.Domain_Full,
+								Value: fd,
+							})
+						}
+						continue
 					}
-					continue
 				}
 				merged.Domain = append(merged.Domain, d)
 			}
@@ -536,17 +755,30 @@ func injectExtra(merged *router.GeoSiteList, dlc *router.GeoSiteList, sectionNam
 
 // ── Step 5: add DIRECT section ──
 
+func parseDirectSpec(raw string) (router.Domain_Type, string) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if strings.HasPrefix(s, "full:") {
+		return router.Domain_Full, strings.TrimSpace(strings.TrimPrefix(s, "full:"))
+	}
+	return router.Domain_RootDomain, s
+}
+
 func addDirectSection(merged *router.GeoSiteList, dlc *router.GeoSiteList, domains []string, dlcSections []string) *router.GeoSiteList {
-	directSet := make(map[string]bool)
+	directRootSet := make(map[string]bool)
+	directFullSet := make(map[string]bool)
 	out := &router.GeoSite{CountryCode: sectionDirect}
-	for _, d := range domains {
-		d = strings.TrimSpace(strings.ToLower(d))
+	for _, raw := range domains {
+		dtype, d := parseDirectSpec(raw)
 		if d == "" {
 			continue
 		}
-		directSet[d] = true
+		if dtype == router.Domain_Full {
+			directFullSet[d] = true
+		} else {
+			directRootSet[d] = true
+		}
 		out.Domain = append(out.Domain, &router.Domain{
-			Type:  router.Domain_RootDomain,
+			Type:  dtype,
 			Value: d,
 		})
 	}
@@ -558,28 +790,46 @@ func addDirectSection(merged *router.GeoSiteList, dlc *router.GeoSiteList, domai
 		}
 	}
 
+	var droppedDirect int
 	for _, secName := range dlcSections {
 		name := strings.ToUpper(strings.TrimSpace(secName))
 		if s, ok := dlcIdx[name]; ok {
-			out.Domain = append(out.Domain, s.Domain...)
+			kept := 0
 			for _, d := range s.Domain {
-				directSet[strings.ToLower(d.Value)] = true
+				val := strings.ToLower(strings.TrimSpace(d.Value))
+				if directDropDomains[val] {
+					droppedDirect++
+					continue
+				}
+				out.Domain = append(out.Domain, d)
+				if d.Type == router.Domain_Full {
+					directFullSet[val] = true
+				} else {
+					directRootSet[val] = true
+				}
+				kept++
 			}
-			fmt.Printf("  DIRECT <- %s (%d domains from dlc.dat)\n", name, len(s.Domain))
+			fmt.Printf("  DIRECT <- %s (%d domains from dlc.dat)\n", name, kept)
 		} else {
 			fmt.Printf("  ✗ %s — not found in dlc.dat\n", name)
 		}
 	}
+	if droppedDirect > 0 {
+		fmt.Printf("  Skipped %d excluded/hijacked domain(s) from DIRECT\n", droppedDirect)
+	}
 
 	out.Domain = dedupDomains(out.Domain)
 
-	// Remove direct domains from DOMAINS to prevent routing conflicts
+	// Remove conflicting entries from DOMAINS:
+	// - RootDomain DIRECT entries drop matching values in DOMAINS (same legacy behavior);
+	// - Full DIRECT entries drop only exact Domain_Full matches in DOMAINS so parent RootDomains stay intact.
 	for _, e := range merged.Entry {
 		if strings.ToUpper(e.CountryCode) == sectionDomains {
 			var filtered []*router.Domain
 			var removed int
 			for _, d := range e.Domain {
-				if directSet[strings.ToLower(d.Value)] {
+				val := strings.ToLower(d.Value)
+				if directRootSet[val] || (directFullSet[val] && d.Type == router.Domain_Full) {
 					removed++
 				} else {
 					filtered = append(filtered, d)
@@ -678,6 +928,84 @@ func dedupCIDRs(cidrs []*router.CIDR) []*router.CIDR {
 		}
 	}
 	return result
+}
+
+// pruneCoveredNames removes literal Domain_Full / Domain_RootDomain rules within a single section
+// that are already subsumed by a shorter plain Domain_RootDomain in the same section.
+// Records carrying attributes (e.g. @cn, @ads) or unknown protobuf fields are always preserved.
+func pruneCoveredNames(in []*router.Domain) []*router.Domain {
+	literal := func(d *router.Domain) bool {
+		if d == nil || d.Value == "" || (d.Type != router.Domain_Full && d.Type != router.Domain_RootDomain) ||
+			strings.HasPrefix(d.Value, ".") || strings.HasSuffix(d.Value, ".") || strings.Contains(d.Value, "..") {
+			return false
+		}
+		for _, c := range d.Value {
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') {
+				return false
+			}
+		}
+		return proto.Equal(d, &router.Domain{Type: d.Type, Value: d.Value})
+	}
+	roots := map[string]bool{}
+	for _, d := range in {
+		if literal(d) && d.Type == router.Domain_RootDomain {
+			roots[d.Value] = true
+		}
+	}
+	result := make([]*router.Domain, 0, len(in))
+next:
+	for _, d := range in {
+		if literal(d) {
+			tail := d.Value
+			if d.Type == router.Domain_Full && roots[tail] {
+				continue
+			}
+			for {
+				_, suffix, hasDot := strings.Cut(tail, ".")
+				if !hasDot {
+					break
+				}
+				if roots[suffix] {
+					continue next
+				}
+				tail = suffix
+			}
+		}
+		result = append(result, d)
+	}
+	return result
+}
+
+// pruneCoveredIPv4 drops IPv4 CIDRs within a single section when a shorter containing
+// supernet is present in the same slice, preserving input order and unknown encodings.
+func pruneCoveredIPv4(in []*router.CIDR) []*router.CIDR {
+	prefix := func(c *router.CIDR) (netip.Prefix, bool) {
+		if c == nil || len(c.Ip) != 4 || c.Prefix > 32 || !proto.Equal(c, &router.CIDR{Ip: c.Ip, Prefix: c.Prefix}) {
+			return netip.Prefix{}, false
+		}
+		a := netip.AddrFrom4([4]byte(c.Ip))
+		return netip.PrefixFrom(a, int(c.Prefix)).Masked(), true
+	}
+	have := make(map[netip.Prefix]struct{}, len(in))
+	for _, c := range in {
+		if q, ok := prefix(c); ok {
+			have[q] = struct{}{}
+		}
+	}
+	out := make([]*router.CIDR, 0, len(in))
+next:
+	for _, c := range in {
+		if q, ok := prefix(c); ok {
+			for n := q.Bits() - 1; n >= 0; n-- {
+				parent := netip.PrefixFrom(q.Addr(), n).Masked()
+				if _, found := have[parent]; found {
+					continue next
+				}
+			}
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 // ipToCIDR turns a bare IP ("1.2.3.4" → /32) or "ip/prefix" string into a router CIDR.

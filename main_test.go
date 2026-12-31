@@ -609,3 +609,173 @@ func TestLoadRequiredListFile_RejectsMissingOrEmpty(t *testing.T) {
 		t.Fatalf("expected error for empty required list")
 	}
 }
+
+func TestPatchZkeen_ReplacesBroadPlainSubstrings(t *testing.T) {
+	raw := &router.GeoSiteList{Entry: []*router.GeoSite{
+		{CountryCode: "DOMAINS", Domain: []*router.Domain{
+			{Type: router.Domain_Plain, Value: "cursor"},
+			{Type: router.Domain_Plain, Value: "samsung"},
+			{Type: router.Domain_Plain, Value: "rezka"},
+			{Type: router.Domain_Plain, Value: "intel."},
+			{Type: router.Domain_Plain, Value: "gemini."},
+			{Type: router.Domain_Plain, Value: "cloudflare"},
+			{Type: router.Domain_Plain, Value: "discord"},
+			{Type: router.Domain_Plain, Value: "telegram"},
+			{Type: router.Domain_Plain, Value: "antigravity"},
+			{Type: router.Domain_Plain, Value: "docker"},
+			{Type: router.Domain_Plain, Value: "intercom"},
+			{Type: router.Domain_RootDomain, Value: "discord.com"},
+			{Type: router.Domain_RootDomain, Value: "telegram.org"},
+			{Type: router.Domain_RootDomain, Value: "cloudflare.com"},
+		}},
+		{CountryCode: "YOUTUBE", Domain: []*router.Domain{
+			{Type: router.Domain_RootDomain, Value: "youtube.com"},
+		}},
+	}}
+	patched := patchZkeen(raw)
+	var doms []*router.Domain
+	for _, e := range patched.Entry {
+		if e.CountryCode == sectionDomains {
+			doms = e.Domain
+		}
+	}
+	matchesHost := func(host string) bool {
+		host = strings.ToLower(host)
+		for _, d := range doms {
+			v := strings.ToLower(d.Value)
+			switch d.Type {
+			case router.Domain_Plain:
+				if strings.Contains(host, v) {
+					return true
+				}
+			case router.Domain_RootDomain:
+				if host == v || strings.HasSuffix(host, "."+v) {
+					return true
+				}
+			case router.Domain_Full:
+				if host == v {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, want := range []string{
+		"cursor.com", "api.cursor.sh", "samsung.com", "asset.samsungvisioncloud.com",
+		"hdrezka.ag", "intel.com", "docker.io", "intercom.com", "betterdiscord.app",
+	} {
+		if !matchesHost(want) {
+			t.Fatalf("expected target host %q to stay matched", want)
+		}
+	}
+	for _, bad := range []string{
+		"mobile-maps-cursors.s3.yandex.net", "www.samsungstore.ru", "berezka-tender.ru",
+		"profintel.ru", "capgemini.com", "cloudflaret.ru", "letelegramme.fr",
+		"antigravitybatteries.com", "docker.ru", "intercomp.ru",
+	} {
+		if matchesHost(bad) {
+			t.Fatalf("false-positive host %q must NOT match after narrowing broad plain rules", bad)
+		}
+	}
+}
+
+func TestAddDirectSection_FullPrefixAndExclusions(t *testing.T) {
+	merged := &router.GeoSiteList{Entry: []*router.GeoSite{
+		{CountryCode: sectionDomains, Domain: []*router.Domain{
+			{Type: router.Domain_RootDomain, Value: "imgur.com"},
+			{Type: router.Domain_Full, Value: "fonts.gstatic.com"},
+			{Type: router.Domain_RootDomain, Value: "gstatic.com"},
+			{Type: router.Domain_RootDomain, Value: "example.org"},
+		}},
+	}}
+	dlc := &router.GeoSiteList{Entry: []*router.GeoSite{
+		{CountryCode: "REDDIT", Domain: []*router.Domain{
+			{Type: router.Domain_RootDomain, Value: "reddit.com"},
+			{Type: router.Domain_RootDomain, Value: "redditstatus.com"},
+		}},
+		{CountryCode: "CATEGORY-GOV-RU", Domain: []*router.Domain{
+			{Type: router.Domain_RootDomain, Value: "gosuslugi.ru"},
+			{Type: router.Domain_RootDomain, Value: "kopeysk-okrug.ru"},
+		}},
+	}}
+
+	res := addDirectSection(merged, dlc, []string{"full:imgur.com", "full:i.imgur.com", "full:fonts.gstatic.com", "ocsp2.apple.com"}, []string{"REDDIT", "CATEGORY-GOV-RU"})
+	var directSec, domSec *router.GeoSite
+	for _, e := range res.Entry {
+		if e.CountryCode == sectionDirect {
+			directSec = e
+		}
+		if e.CountryCode == sectionDomains {
+			domSec = e
+		}
+	}
+	hasRule := func(s *router.GeoSite, typ router.Domain_Type, val string) bool {
+		for _, d := range s.Domain {
+			if d.Type == typ && strings.EqualFold(d.Value, val) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !hasRule(directSec, router.Domain_Full, "imgur.com") || !hasRule(directSec, router.Domain_Full, "i.imgur.com") {
+		t.Fatalf("expected full:imgur.com and full:i.imgur.com in DIRECT")
+	}
+	if !hasRule(domSec, router.Domain_RootDomain, "imgur.com") {
+		t.Fatalf("full:imgur.com in DIRECT must NOT strip parent RootDomain imgur.com from DOMAINS")
+	}
+	if hasRule(domSec, router.Domain_Full, "fonts.gstatic.com") {
+		t.Fatalf("exact Domain_Full fonts.gstatic.com should be removed from DOMAINS when added to DIRECT")
+	}
+	if !hasRule(domSec, router.Domain_RootDomain, "gstatic.com") {
+		t.Fatalf("parent RootDomain gstatic.com must remain in DOMAINS")
+	}
+	if hasRule(directSec, router.Domain_RootDomain, "redditstatus.com") || hasRule(directSec, router.Domain_RootDomain, "kopeysk-okrug.ru") {
+		t.Fatalf("excluded/hijacked domains must be dropped from DIRECT")
+	}
+	if !hasRule(directSec, router.Domain_RootDomain, "reddit.com") || !hasRule(directSec, router.Domain_RootDomain, "gosuslugi.ru") {
+		t.Fatalf("valid DIRECT domains reddit.com and gosuslugi.ru must remain")
+	}
+}
+
+func TestIsYouTube_IncludesExactYtBeOnly(t *testing.T) {
+	if !isYouTube(&router.Domain{Type: router.Domain_RootDomain, Value: "yt.be"}) {
+		t.Fatalf("expected yt.be to match isYouTube")
+	}
+	if !isYouTube(&router.Domain{Type: router.Domain_RootDomain, Value: "www.yt.be"}) {
+		t.Fatalf("expected www.yt.be to match isYouTube")
+	}
+	if isYouTube(&router.Domain{Type: router.Domain_RootDomain, Value: "myyt.be"}) {
+		t.Fatalf("myyt.be must NOT match isYouTube")
+	}
+}
+
+func TestPruneCoveredNames_PreservesAttributes(t *testing.T) {
+	in := []*router.Domain{
+		{Type: router.Domain_RootDomain, Value: "example.com"},
+		{Type: router.Domain_RootDomain, Value: "sub.example.com"},
+		{Type: router.Domain_Full, Value: "example.com"},
+		{Type: router.Domain_Full, Value: "a.example.com"},
+		{Type: router.Domain_Full, Value: "tagged.example.com", Attribute: []*router.Domain_Attribute{{Key: "cn"}}},
+		{Type: router.Domain_Plain, Value: "example"},
+	}
+	got := pruneCoveredNames(in)
+	if len(got) != 3 {
+		t.Fatalf("expected 3 rules preserved (root, tagged full, plain), got %d: %v", len(got), got)
+	}
+}
+
+func TestPruneCoveredIPv4(t *testing.T) {
+	in := []*router.CIDR{
+		{Ip: []byte{104, 16, 0, 0}, Prefix: 12},
+		{Ip: []byte{104, 18, 1, 0}, Prefix: 24},
+		{Ip: []byte{1, 1, 1, 0}, Prefix: 24},
+	}
+	got := pruneCoveredIPv4(in)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 CIDRs after pruning covered /24, got %d", len(got))
+	}
+	if got[0].Prefix != 12 || got[1].Ip[0] != 1 {
+		t.Fatalf("unexpected remaining CIDRs: %v", got)
+	}
+}
