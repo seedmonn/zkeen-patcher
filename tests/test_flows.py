@@ -1,3 +1,4 @@
+from pathlib import Path
 import re
 import pytest
 import update_geofiles as ugf
@@ -851,7 +852,7 @@ def test_post_check_xray_detects_pid_change():
 
 def test_apply_xui_stale_pid_triggers_ssh_fallback_and_succeeds(tmp_path):
     t = {"name": "LV-1", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "seedmon"},
-         "geo_dir": "/d", "panel": {"base": "https://lv1-panel.zyulkov.ru:8443/p", "token": "t"}}
+         "geo_dir": "/d", "panel": {"base": "https://relay1.invalid:8443/p", "token": "t"}}
     golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
               "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
     for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
@@ -867,7 +868,7 @@ def test_apply_xui_stale_pid_triggers_ssh_fallback_and_succeeds(tmp_path):
 
 def test_apply_xui_stale_pid_after_both_restarts_keeps_pending_reload(tmp_path):
     t = {"name": "LV-1", "kind": "xui", "ssh": {"host": "h", "port": 53908, "user": "seedmon"},
-         "geo_dir": "/d", "panel": {"base": "https://lv1-panel.zyulkov.ru:8443/p", "token": "t"}}
+         "geo_dir": "/d", "panel": {"base": "https://relay1.invalid:8443/p", "token": "t"}}
     golden = {"geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
               "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")}}
     for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
@@ -898,3 +899,103 @@ def test_apply_router_stale_pid_keeps_pending_reload(tmp_path):
     assert r.get("needs_reload") is True
     assert "PID unchanged" in r["msg"]
     assert d.box["/opt/etc/xray/dat/ip.dat"] == b"NEW_IP"
+
+
+def test_validate_target_rejects_whitespace_panel_hosts():
+    for host in ["", "   ", "a b.invalid", "node\t.invalid"]:
+        t = {
+            "name": "TEST",
+            "kind": "xui",
+            "geo_dir": "/d",
+            "ssh": {"host": "node.invalid", "port": 22, "user": "root"},
+            "panel": {"base": f"https://{host}:8443", "token": "t"},
+        }
+        with pytest.raises(ugf.UpdateError):
+            ugf.validate_target(t)
+
+
+def test_apply_xui_precheck_pgrep_rc2_keeps_pending_reload(tmp_path):
+    t = {
+        "name": "TEST",
+        "kind": "xui",
+        "geo_dir": "/d",
+        "ssh": {"host": "node.invalid", "port": 22, "user": "root"},
+        "panel": {"base": "https://node.invalid:8443", "token": "t"},
+    }
+    golden = {
+        "geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"OLD_IP")},
+        "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"OLD_GEO")},
+    }
+    for pre_out in ("4242\n", ""):
+        seen = []
+        d = FakeDeps()
+        orig_exec = d.ssh_exec
+        def fake_exec(client, cmd, stdin_data=None, _pre_out=pre_out, _seen=seen, _orig=orig_exec):
+            if "pgrep" in cmd:
+                _seen.append(1)
+                return (2, _pre_out, "read failure") if len(_seen) == 1 else (0, "4242\n", "")
+            return _orig(client, cmd, stdin_data=stdin_data)
+        d.ssh_exec = fake_exec
+        r = ugf.apply_xui(t, golden, force=False, deps=d, force_reload=True)
+        assert r["ok"] is False, r
+        assert r.get("needs_reload") is True, r
+        assert "pre-restart xray PID read failed" in r["msg"], r
+
+
+def test_apply_xui_rollback_not_verified_when_second_pre_sha_missing(tmp_path):
+    t = {
+        "name": "TEST",
+        "kind": "xui",
+        "geo_dir": "/d",
+        "ssh": {"host": "node.invalid", "port": 22, "user": "root"},
+        "panel": {"base": "https://node.invalid:8443", "token": "t"},
+    }
+    golden = {
+        "geoip.dat": {"path": str(tmp_path / "geoip.dat"), "sha": ugf.sha256_bytes(b"NEW_IP")},
+        "geosite.dat": {"path": str(tmp_path / "geosite.dat"), "sha": ugf.sha256_bytes(b"NEW_GEO")},
+    }
+    for rel, b in [("geoip.dat", b"NEW_IP"), ("geosite.dat", b"NEW_GEO")]:
+        (tmp_path / rel).write_bytes(b)
+    # Case A: second initial remote_sha256 raises -> aborts BEFORE mutating ip.dat
+    d = FakeDeps()
+    orig_sha = d.remote_sha256
+    def flaky_sha(client, path):
+        if path.endswith("/geo.dat"):
+            raise OSError("second read failed")
+        return orig_sha(client, path)
+    d.remote_sha256 = flaky_sha
+    r = ugf.apply_xui(t, golden, force=False, deps=d)
+    assert r["ok"] is False
+    assert "rolled back (verified)" not in r["msg"], r["msg"]
+    assert d.box["/d/ip.dat"] == b"OLD_IP"
+
+    # Case B: _rollback_applied with incomplete pre_shas (missing geo.dat key) must NOT verify
+    d2 = FakeDeps()
+    d2.box["/d/ip.dat.bak"] = b"OLD_IP"
+    d2.box["/d/ip.dat"] = b"NEW_IP"
+    ok_rb, err_rb = ugf._rollback_applied(
+        "CLIENT", d2, "/d",
+        applied={"ip.dat": ugf.sha256_bytes(b"NEW_IP")},
+        pre_shas={"ip.dat": ugf.sha256_bytes(b"OLD_IP")},
+    )
+    assert ok_rb is False
+    assert "geo.dat" in err_rb and "missing prior SHA256" in err_rb
+
+
+def test_no_live_panel_hosts_in_repo():
+    root = Path(__file__).resolve().parents[1]
+    pat = re.compile(r"(?:beget|timeweb|est-panel|lv1-panel|fin-panel)\.zyulkov\.ru|zyulkov\.ru", re.I)
+    hits = []
+    for sub in ("tests", "scripts", ".github"):
+        p = root / sub
+        if not p.exists():
+            continue
+        for f in p.rglob("*"):
+            if f.is_file() and f.suffix in (".py", ".yml", ".yaml", ".sh", ".md", ".json"):
+                txt = f.read_text(errors="replace")
+                if pat.search(txt):
+                    hits.append(str(f.relative_to(root)))
+    main_go = root / "main.go"
+    if main_go.exists() and pat.search(main_go.read_text(errors="replace")):
+        hits.append("main.go")
+    assert hits == [], f"live domain found in public repo files: {hits}"

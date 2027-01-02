@@ -74,7 +74,12 @@ def validate_target(t: dict) -> None:
         for k in ("base", "token"):
             if k not in t["panel"]:
                 raise UpdateError(f"target {t['name']} panel missing {k}")
-        base_url = str(t["panel"]["base"]).strip()
+        raw_base = t["panel"]["base"]
+        if not isinstance(raw_base, str):
+            raise UpdateError(f"target {t['name']} panel.base must be a string")
+        base_url = raw_base.strip()
+        if not base_url or any(ch.isspace() for ch in base_url):
+            raise UpdateError(f"target {t['name']} panel.base must not be blank or contain whitespace")
         parsed = urlsplit(base_url)
         hostport = parsed.netloc.rsplit("@", 1)[-1]
         if hostport.startswith("["):
@@ -88,7 +93,12 @@ def validate_target(t: dict) -> None:
             raise UpdateError(f"target {t['name']} panel.base has invalid port: {exc}") from exc
         if port is not None and not (1 <= port <= 65535):
             raise UpdateError(f"target {t['name']} panel.base port must be in 1..65535 (got {port})")
-        if parsed.scheme != "https" or not parsed.hostname:
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or not parsed.hostname.strip()
+            or any(ch.isspace() for ch in parsed.hostname)
+        ):
             raise UpdateError(f"target {t['name']} panel.base must use https:// with a valid host")
         validate_panel_verify(t["panel"].get("verify", True), t["name"])
     elif t["kind"] == "router":
@@ -474,18 +484,29 @@ def probe_target(t, deps):
     finally:
         c.close()
 
-def _get_xray_pids(deps, client):
+def _get_xray_pids_status(deps, client):
     # Match exact Xray process comm names only (never pgrep -f, which falsely matches
     # log readers like `xzcat xray-debug.log.xz`).
+    # Distinguish pgrep rc=0 (found), rc=1 (not running), and rc>=2 / error (read failure).
     rc, out, _ = deps.ssh_exec(client, "pgrep -x xray || pgrep -x xray-linux-amd6 || pgrep -x xray-linux-arm6")
-    if rc != 0 or not out:
-        return set()
-    return {tok for tok in out.split() if tok.isdigit()}
+    if rc == 0:
+        pids = {tok for tok in (out or "").split() if tok.isdigit()}
+        return (bool(pids), pids)
+    if rc == 1:
+        return (True, set())
+    return (False, set())
 
 
-def _post_check_xray(deps, client, pre_pids=None):
-    pids = _get_xray_pids(deps, client)
-    if not pids:
+def _get_xray_pids(deps, client):
+    ok, pids = _get_xray_pids_status(deps, client)
+    return pids if ok else set()
+
+
+def _post_check_xray(deps, client, pre_pids=None, pre_ok=True):
+    if not pre_ok:
+        return False
+    post_ok, pids = _get_xray_pids_status(deps, client)
+    if not post_ok or not pids:
         return False
     if pre_pids:
         return bool(pids - set(pre_pids))
@@ -548,9 +569,14 @@ def _rollback_applied(client, deps, geo_dir, applied, pre_shas, user="root", sud
                 errors.append(msg)
         except Exception as exc:
             errors.append(f"{remote}: {exc}")
-    for remote, expected in pre_shas.items():
+    expected_remotes = [remote for remote, _ in FILE_MAP]
+    for remote in pre_shas:
+        if remote not in expected_remotes:
+            expected_remotes.append(remote)
+    for remote in expected_remotes:
         if remote in applied:
             continue
+        expected = pre_shas.get(remote)
         try:
             if not expected:
                 errors.append(f"{remote}: missing prior SHA256; cannot verify pair rollback")
@@ -600,11 +626,12 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_b
     try:
         # Connect inside try: a down host must not abort the multi-target run.
         client = deps.ssh_connect(t["ssh"])
+        for remote, _ in FILE_MAP:
+            pre_shas[remote] = deps.remote_sha256(client, f"{geo_dir}/{remote}")
         for remote, rel in FILE_MAP:
             tgt = f"{geo_dir}/{remote}"
             gsha = golden[rel]["sha"]
-            pre_sha = deps.remote_sha256(client, tgt)
-            pre_shas[remote] = pre_sha
+            pre_sha = pre_shas[remote]
             if should_skip_file(pre_sha, gsha, force):
                 _ensure_owner_mode(client, deps, tgt, user=user, sudo_pw=sudo_pw)
                 continue
@@ -628,7 +655,7 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_b
             return {"ok": True, "msg": f"{name}: up to date (sha match)", "sha": {}}
         if no_restart:
             return {"ok": True, "msg": f"{name}: updated {','.join(applied)} (--no-restart; core not restarted)", "sha": applied, "needs_reload": bool(applied)}
-        pre_pids = _get_xray_pids(deps, client)
+        pre_ok, pre_pids = _get_xray_pids_status(deps, client)
         try:
             ok = deps.restart_xray(t["panel"]["base"], t["panel"]["token"], verify=panel_verify)
         except TypeError:
@@ -646,9 +673,9 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_b
         if not ok:
             return {"ok": False, "msg": f"{name}: restart API failed; files written but xray NOT restarted", "sha": applied, "needs_reload": True}
         deps.sleep(5)
-        post_pids = _get_xray_pids(deps, client)
-        pid_changed = bool(post_pids) and (not pre_pids or bool(post_pids - pre_pids))
-        if post_pids and not pid_changed and restarted_via == "xray restarted":
+        post_ok, post_pids = _get_xray_pids_status(deps, client)
+        pid_changed = pre_ok and post_ok and bool(post_pids) and (not pre_pids or bool(post_pids - pre_pids))
+        if pre_ok and post_ok and post_pids and not pid_changed and restarted_via == "xray restarted":
             # Panel API returned success, but Xray kept its pre-restart PID; escalate to SSH restart.
             restart_cmd = "systemctl restart x-ui"
             if needs_sudo(user):
@@ -657,16 +684,28 @@ def apply_xui(t, golden, force, deps, no_restart=False, force_reload=False, on_b
             if rc == 0:
                 restarted_via = "xray restarted (via ssh fallback after stale PID)"
                 deps.sleep(5)
-                post_pids = _get_xray_pids(deps, client)
-                pid_changed = bool(post_pids) and (not pre_pids or bool(post_pids - pre_pids))
+                post_ok, post_pids = _get_xray_pids_status(deps, client)
+                pid_changed = pre_ok and post_ok and bool(post_pids) and (not pre_pids or bool(post_pids - pre_pids))
         if pid_changed:
             what = f"updated {','.join(applied)}" if applied else "pending reload completed"
             return {"ok": True, "msg": f"{name}: {what} + {restarted_via}", "sha": applied}
-        if post_pids:
-            # Xray remained alive on the pre-restart PID; keep pending-reload armed without rolling back healthy files.
+        if not post_ok:
             return {
                 "ok": False,
-                "msg": f"{name}: xray PID unchanged after restart ({','.join(sorted(post_pids))}); reload unverified",
+                "msg": f"{name}: post-restart xray PID read failed; reload unverified",
+                "sha": applied,
+                "needs_reload": True,
+            }
+        if post_pids:
+            # Xray is alive, either PID stayed unchanged or pre-restart baseline could not be read.
+            reason = (
+                f"pre-restart xray PID read failed (running PIDs: {','.join(sorted(post_pids))})"
+                if not pre_ok
+                else f"xray PID unchanged after restart ({','.join(sorted(post_pids))})"
+            )
+            return {
+                "ok": False,
+                "msg": f"{name}: {reason}; reload unverified",
                 "sha": applied,
                 "needs_reload": True,
             }
@@ -763,11 +802,12 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False, o
             if not _post_check_xray(deps, client):
                 return {"ok": False, "msg": f"{name}: xray down after {sync_cmd}", "sha": verified, "needs_reload": True}
             return {"ok": True, "msg": f"{name}: synced via local validator + router xray verified", "sha": verified}
+        for remote, _ in FILE_MAP:
+            pre_shas[remote] = deps.remote_sha256(client, f"{geo_dir}/{remote}")
         for remote, rel in FILE_MAP:
             tgt = f"{geo_dir}/{remote}"
             gsha = golden[rel]["sha"]
-            pre_sha = deps.remote_sha256(client, tgt)
-            pre_shas[remote] = pre_sha
+            pre_sha = pre_shas[remote]
             if should_skip_file(pre_sha, gsha, force):
                 _ensure_owner_mode(client, deps, tgt, user=user, sudo_pw=sudo_pw)
                 continue
@@ -789,19 +829,31 @@ def apply_router(t, golden, force, deps, no_restart=False, force_reload=False, o
             return {"ok": True, "msg": f"{name}: up to date", "sha": {}}
         if no_restart:
             return {"ok": True, "msg": f"{name}: updated {','.join(applied)} (--no-restart; core not restarted)", "sha": applied, "needs_reload": bool(applied)}
-        pre_pids = _get_xray_pids(deps, client)
+        pre_ok, pre_pids = _get_xray_pids_status(deps, client)
         rc, _, _ = deps.ssh_exec(client, restart_cmd, stdin_data=(sudo_pw if (needs_sudo(user) and sudo_pw) else None))
         if rc != 0:
             return {"ok": False, "msg": f"{name}: {restart_cmd} failed (rc={rc}); files written but core NOT restarted", "sha": applied, "needs_reload": True}
         deps.sleep(5)
-        post_pids = _get_xray_pids(deps, client)
-        if post_pids and (not pre_pids or bool(post_pids - pre_pids)):
+        post_ok, post_pids = _get_xray_pids_status(deps, client)
+        if pre_ok and post_ok and post_pids and (not pre_pids or bool(post_pids - pre_pids)):
             what = "updated" if applied else "pending reload completed"
             return {"ok": True, "msg": f"{name}: {what} + router xray restarted", "sha": applied}
-        if post_pids:
+        if not post_ok:
             return {
                 "ok": False,
-                "msg": f"{name}: xray PID unchanged after {restart_cmd} ({','.join(sorted(post_pids))}); reload unverified",
+                "msg": f"{name}: post-restart xray PID read failed after {restart_cmd}; reload unverified",
+                "sha": applied,
+                "needs_reload": True,
+            }
+        if post_pids:
+            reason = (
+                f"pre-restart xray PID read failed (running PIDs: {','.join(sorted(post_pids))})"
+                if not pre_ok
+                else f"xray PID unchanged after {restart_cmd} ({','.join(sorted(post_pids))})"
+            )
+            return {
+                "ok": False,
+                "msg": f"{name}: {reason}; reload unverified",
                 "sha": applied,
                 "needs_reload": True,
             }
